@@ -1,29 +1,55 @@
-# lab-repo-template
+# AIGCT support
 
-Backbone for Huang Lab repos. **Use this template**, then [SETUP.md](./SETUP.md).
+Python tools for AIGCT analysis and OpenRouter-assisted variant evaluation.
 
-> **This is a menu, not a mandate.** Take the parts that fit your project and delete the rest - an unused scaffold or a convention nobody follows is worse than nothing. Only two things are lab-wide: the git identity in SETUP step 3, and never committing raw data.
+## Clone and install
 
-Each piece exists because a repo needed it patched in by hand later ([2026-08-13 review](https://github.com/Huang-lab/HuangLabCodeReview)).
+Python 3.10 or newer is required.
 
-| Keep if... | Files |
-|---|---|
-| always | [.gitignore](./.gitignore), [LICENSE](./LICENSE) |
-| an agent touches this repo | [AGENTS.md](./AGENTS.md), [CLAUDE.md](./CLAUDE.md) |
-| you have tests | [.github/workflows/ci.yml](./.github/workflows/ci.yml) - detects Python/R/Rust, runs only what's present |
-| the repo will go public or back a manuscript | [scripts/scan_history.sh](./scripts/scan_history.sh), [scripts/check_hygiene.sh](./scripts/check_hygiene.sh) |
-| it's a pipeline | `src/` `steps/` `tests/` (Python), `R/`, `crates/` (Rust) - one passing test each |
-| it touches participant data | [data/README.md](./data/README.md) |
-| it produces committed outputs | [results/README.md](./results/README.md) |
-| the reasoning matters more than the code | [docs/](./docs) - DD-numbered decisions, pseudocode |
-| you want them | [CONVENTIONS.md](./CONVENTIONS.md), PR/issue templates, dependabot, pre-commit, `CITATION.cff` |
+```bash
+git clone <repository-url>
+cd aigct-support
+python3 -m venv .venv
+source .venv/bin/activate
+python -m pip install --upgrade pip
+python -m pip install -e '.[dev]'
+```
 
-## Naming
+On Windows PowerShell, activate the environment with:
 
-Repos are **kebab-case** (`cancer-risk-msm`) unless the repo *is* a published tool, which keeps its own name (`fastVEP`, `RastQC`). [Details](./CONVENTIONS.md#repository-names).
+```powershell
+.venv\Scripts\Activate.ps1
+```
 
-## Three practices worth more than any file here
+## Run
 
-1. **Mutation-check tests** - break the code, confirm the test fails, then commit. (fastVEP #80)
-2. **Commit bodies like methods sections** - name the real-data observation. (Cancer-risk-MSM)
-3. **`_NOT_GROUND_TRUTH` in column names** - can't be mistaken for truth downstream. (Proteomic-CKD)
+```bash
+python steps/01_cohort.py --help
+python llm_vep/compare_runs.py --help
+python llm_vep/submit_variants.py --help
+```
+
+Set an OpenRouter key only in your shell or local environment; never commit it:
+
+```bash
+export OPENROUTER_API_KEY="your-key"
+aigct-submit-variants variants.csv scored_variants.csv --disease-area CANCER
+```
+
+The input CSV must contain `GENOME_ASSEMBLY`, `CHROMOSOME`, `POSITION`, `REFERENCE_NUCLEOTIDE`, and `ALTERNATE_NUCLEOTIDE`. Optional metadata can be supplied with `--variant-csv`.
+
+See [LLM VEP usage](llm_vep/README.md).
+
+## Test and lint
+
+```bash
+./scripts/check_hygiene.sh
+pytest -q
+ruff check .
+ruff format --check .
+```
+
+## Repository conventions
+
+- Raw data, cluster output, credentials, virtual environments, and scratch files must not be committed.
+- Machine-local paths should be parameterized or supplied through environment variables.

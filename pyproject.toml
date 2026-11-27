@@ -3,17 +3,14 @@ requires = ["setuptools>=84.0.0"]
 build-backend = "setuptools.build_meta"
 
 [project]
-name = "analysis"
+name = "aigct-support"
 version = "0.1.0"
-description = "<One sentence. Same as the GitHub description.>"
+description = "Analysis and LLM-assisted variant evaluation tools for AIGCT"
 readme = "README.md"
 requires-python = ">=3.10"
 license = { text = "MIT" }
 dependencies = [
-    # Pin ranges, not exact versions, for analysis code. Exact pins belong in a
-    # lock file or environment.yml so a reader can reproduce a specific run.
-    # "pandas>=2.0",
-    # "numpy>=1.24",
+    "pandas>=2.0,<4",
 ]
 
 [project.optional-dependencies]
@@ -27,8 +24,15 @@ dev = [
     "ruff==0.16.5",
 ]
 
-[tool.setuptools.packages.find]
-where = ["src"]
+[project.scripts]
+aigct-submit-variants = "llm_vep.submit_variants:main"
+
+[tool.setuptools]
+packages = ["analysis", "llm_vep"]
+
+[tool.setuptools.package-dir]
+analysis = "src/analysis"
+llm_vep = "llm_vep"
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

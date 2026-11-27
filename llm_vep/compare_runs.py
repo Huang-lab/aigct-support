@@ -6,6 +6,7 @@ from __future__ import annotations
 import argparse
 import csv
 import math
+from collections import Counter
 from itertools import combinations
 from pathlib import Path
 from typing import Iterable
@@ -95,7 +96,7 @@ def pearson_correlation(xs: list[float], ys: list[float]) -> float:
 
 def pairwise_metrics(
     scores_a: dict[str, float], scores_b: dict[str, float], tolerance: float
-) -> dict[str, float | int]:
+) -> dict[str, float | int | dict[float, int]]:
     shared = sorted(set(scores_a) & set(scores_b))
     if not shared:
         raise ValueError("No shared variants between the two runs.")
@@ -108,6 +109,9 @@ def pairwise_metrics(
     minus_one_count = sum(
         1 for k in shared if scores_a[k] == -1.0 or scores_b[k] == -1.0
     )
+
+    # Count occurrences of each distinct value across both lists.
+    value_counts = dict(sorted(Counter(vals_a + vals_b).items()))
 
     return {
         "shared_variants": len(shared),
@@ -124,6 +128,7 @@ def pairwise_metrics(
         "max_abs_delta": max(deltas),
         "pearson_r": pearson_correlation(vals_a, vals_b),
         "frac_within_tolerance": within,
+        "value_counts": value_counts,
     }
 
 
@@ -161,6 +166,7 @@ def write_summary_csv(path: str, rows: list[dict[str, object]]) -> None:
         "max_abs_delta",
         "pearson_r",
         "frac_within_tolerance",
+        "value_counts",
     ]
     with output_path.open("w", newline="", encoding="utf-8") as handle:
         writer = csv.DictWriter(handle, fieldnames=fieldnames)
@@ -220,6 +226,7 @@ def main() -> int:
         print(f"max_abs_delta: {row['max_abs_delta']:.6f}")
         print(f"pearson_r: {row['pearson_r']:.6f}")
         print(f"frac_within_tolerance: {row['frac_within_tolerance']:.6f}")
+        print(f"value_counts: {row['value_counts']}")
         print()
 
     if args.output:

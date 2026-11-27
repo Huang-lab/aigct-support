@@ -53,6 +53,23 @@ def canonical_name(key: str) -> str:
     return key.strip().upper().replace(" ", "_")
 
 
+def normalize_api_key(api_key: str | None) -> str:
+    """Return a usable OpenRouter API key from an environment or CLI value."""
+    if api_key is None:
+        raise ValueError("No OpenRouter API key was provided.")
+
+    key = api_key.strip().strip("\"'“”‘’")
+    if not key:
+        raise ValueError("No OpenRouter API key was provided.")
+    if not key.isascii():
+        raise ValueError(
+            "The OpenRouter API key contains non-ASCII characters. "
+            "Export only the key value (for example, sk-or-v1-...) "
+            "without smart quotes."
+        )
+    return key
+
+
 def normalize_cli_args(argv: list[str] | None = None) -> list[str]:
     if argv is None:
         argv = sys.argv[1:]
@@ -89,8 +106,16 @@ def parse_args() -> argparse.Namespace:
         "input_csv", help="Path to the input CSV file containing variant records."
     )
     parser.add_argument(
+        "variant_csv",
+        help="CSV containing variant metadata to merge by genomic coordinates.",
+    )
+    parser.add_argument(
         "output_name",
         help="Name of the output CSV file to create under llm_vep/data/ (for example: variants_scores.csv).",
+    )
+    parser.add_argument(
+        "--exclude-name",
+        help="Path to the CSV file containing variants to exclude from scoring.",
     )
     parser.add_argument(
         "--disease-area",
@@ -122,7 +147,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--api-mode",
         choices=["sync", "batch"],
-        default="batch",
+        default="sync",
         help=(
             "Use the synchronous chat endpoint or the OpenRouter batch API. "
             "Default: batch."
@@ -165,6 +190,15 @@ def parse_args() -> argparse.Namespace:
         default="OPENROUTER",
         help="Source label to store in the output CSV for each scored variant.",
     )
+    parser.add_argument(
+        "--output-mode",
+        choices=["overwrite", "append"],
+        default="overwrite",
+        help=(
+            "Write a fresh output file or append to an existing output file when "
+            "the target already exists."
+        ),
+    )
     return parser.parse_args(normalize_cli_args())
 
 
@@ -189,11 +223,13 @@ def emit_progress(message: str, progress_file: Path | None = None) -> None:
 
 
 def write_partial_output_csv(
+    first_time: bool,
     output_path: Path,
     rows: list[dict[str, Any]],
     scores: list[float | None],
     rationales: list[str | None],
     score_source: str,
+    append: bool = False,
 ) -> None:
     has_meta = any(
         row.get("RS_DBSNP", "") or (rationale or "")
@@ -207,9 +243,13 @@ def write_partial_output_csv(
         ]
     )
 
-    with output_path.open("w", newline="", encoding="utf-8") as handle:
+    write_header = not output_path.exists() or (not append and first_time)
+    with output_path.open(
+        "w" if write_header else "a", newline="", encoding="utf-8"
+    ) as handle:
         writer = csv.DictWriter(handle, fieldnames=fieldnames)
-        writer.writeheader()
+        if write_header:
+            writer.writeheader()
         for row, score, rationale in zip(rows, scores, rationales):
             if score is None:
                 continue
@@ -234,36 +274,92 @@ def normalize_fieldnames(fieldnames: list[str]) -> dict[str, str]:
 
 
 def read_variant_rows(
-    input_csv: str, skip_rows: int = 0
+    input_csv: str,
+    variant_csv: str | None = None,
+    output_path: Path | None = None,
+    exclude_path: Path | None = None,
+    output_mode: str = "overwrite",
+    skip_rows: int = 0,
 ) -> tuple[list[str], list[dict[str, Any]]]:
     try:
-        with open(input_csv, "r", newline="", encoding="utf-8") as handle:
-            reader = csv.DictReader(handle)
-            if reader.fieldnames is None:
-                raise ValueError("The CSV is missing a header row.")
-
-            field_map = normalize_fieldnames(reader.fieldnames)
-            missing = [
-                col for col in REQUIRED_COLUMNS if canonical_name(col) not in field_map
-            ]
-            if missing:
-                raise ValueError(
-                    "The input CSV is missing required columns: " + ", ".join(missing)
-                )
-
-            rows: list[dict[str, Any]] = []
-            for _ in range(skip_rows):
-                next(reader, None)
-            for row in reader:
-                rows.append(row)
+        df = pd.read_csv(input_csv)
     except FileNotFoundError as exc:
         raise FileNotFoundError(f"Input CSV not found: {input_csv}") from exc
+    except pd.errors.EmptyDataError as exc:
+        raise ValueError("The CSV is empty or missing a header row.") from exc
 
-    df_rows = pd.DataFrame(rows)
-    df_rows["POSITION"] = df_rows["POSITION"].astype(int)
-    df_rows["CHROMOSOME"] = df_rows["CHROMOSOME"].astype(str)
-    rows = df_rows.to_dict(orient="records")
-    return list(reader.fieldnames), rows
+    if df.columns.empty:
+        raise ValueError("The CSV is missing a header row.")
+
+    if skip_rows:
+        df = df.iloc[skip_rows:].reset_index(drop=True)
+
+    fieldnames = list(df.columns)
+    field_map = normalize_fieldnames(fieldnames)
+    missing = [col for col in REQUIRED_COLUMNS if canonical_name(col) not in field_map]
+    if missing:
+        raise ValueError(
+            "The input CSV is missing required columns: " + ", ".join(missing)
+        )
+
+    df = df.copy()
+    df["POSITION"] = pd.to_numeric(df["POSITION"], errors="raise").astype(int)
+    df["CHROMOSOME"] = df["CHROMOSOME"].astype(str)
+
+    if variant_csv:
+        variant_df = pd.read_csv(variant_csv)
+        variant_df["POSITION"] = pd.to_numeric(
+            variant_df["POSITION"], errors="raise"
+        ).astype(int)
+        variant_df["CHROMOSOME"] = variant_df["CHROMOSOME"].astype(str)
+        df = df.merge(
+            variant_df,
+            on=[
+                "GENOME_ASSEMBLY",
+                "CHROMOSOME",
+                "POSITION",
+                "REFERENCE_NUCLEOTIDE",
+                "ALTERNATE_NUCLEOTIDE",
+            ],
+            how="inner",
+        )
+
+    existing_df = None
+    if exclude_path and exclude_path.exists():
+        existing_df = pd.read_csv(exclude_path)
+    elif output_mode == "append" and output_path and output_path.exists():
+        existing_df = pd.read_csv(output_path)
+    if existing_df is not None:
+        if not existing_df.empty:
+            existing_df["POSITION"] = pd.to_numeric(
+                existing_df["POSITION"], errors="raise"
+            ).astype(int)
+            existing_df["CHROMOSOME"] = existing_df["CHROMOSOME"].astype(str)
+            existing_df = existing_df[
+                [
+                    "GENOME_ASSEMBLY",
+                    "CHROMOSOME",
+                    "POSITION",
+                    "REFERENCE_NUCLEOTIDE",
+                    "ALTERNATE_NUCLEOTIDE",
+                ]
+            ]
+            df = df.merge(
+                existing_df,
+                on=[
+                    "GENOME_ASSEMBLY",
+                    "CHROMOSOME",
+                    "POSITION",
+                    "REFERENCE_NUCLEOTIDE",
+                    "ALTERNATE_NUCLEOTIDE",
+                ],
+                how="left",
+                indicator=True,
+            )
+            df = df[df["_merge"] == "left_only"].drop(columns="_merge")
+
+    rows = df.to_dict(orient="records")
+    return fieldnames, rows
 
 
 def build_coding_status_instruction(variant: dict[str, Any]) -> str:
@@ -364,10 +460,30 @@ def build_prompt(
                 "- ALTERNATE NUCLEOTIDE: "
                 f"{variant.get('ALTERNATE_NUCLEOTIDE', variant.get('alternate_nucleotide', ''))}"
             ),
+            (
+                "- GENE SYMBOL: "
+                f"{variant.get('GENE_SYMBOL', variant.get('gene_symbol', ''))}"
+            ),
+            (
+                "- ENSEMBL TRANSCRIPT ID: "
+                f"{variant.get('ENSEMBL_TRANSCRIPT_ID', variant.get('ensembl_transcript_id', ''))}"
+            ),
+            (
+                "- REFERENCE AMINO ACID: "
+                f"{variant.get('REFERENCE_AMINO_ACID', variant.get('reference_amino_acid', ''))}"
+            ),
+            (
+                "- ALTERNATE AMINO ACID: "
+                f"{variant.get('ALTERNATE_AMINO_ACID', variant.get('alternate_amino_acid', ''))}"
+            ),
+            (
+                "- AMINO ACID POSITION: "
+                f"{variant.get('AMINO_ACID_POSITION', variant.get('amino_acid_position', ''))}"
+            ),
         ]
     )
     dbs = variant.get("RS_DBSNP", "")
-    print(f"Building prompt for variant:\n{dbs}", flush=True)
+    # print(f"Building prompt for variant:\n{dbs}", flush=True)
     # variant_context = "RS DBSNP: " + variant.get("RS_DBSNP", "")
     disease_context = (
         "general disease contexts"
@@ -402,7 +518,7 @@ Rules:
   alone.
 - Use the disease context to modulate the score, but do not assume a variant
   is pathogenic without evidence.
-- Normalize the final score to a value between 0.0 and 1.0.
+- Normalize the final score to a value between 0.0 and 1.0 with 4 decimal places of precision.
 - Do not output markdown fences or any extra text.
 """.strip()
 
@@ -488,6 +604,37 @@ def build_batch_prompt(
     return "\n\n".join(lines)
 
 
+def _response_was_truncated(item: Any) -> bool:
+    if not isinstance(item, dict):
+        return False
+
+    for candidate in (item, item.get("response"), item.get("message")):
+        if not isinstance(candidate, dict):
+            continue
+        choices = candidate.get("choices") or []
+        if not isinstance(choices, list) or not choices:
+            continue
+        first_choice = choices[0]
+        if (
+            isinstance(first_choice, dict)
+            and first_choice.get("finish_reason") == "length"
+        ):
+            return True
+    return False
+
+
+def _looks_like_partial_json_response(text: str) -> bool:
+    cleaned = text.strip()
+    if not cleaned:
+        return False
+    if cleaned.startswith("```"):
+        cleaned = re.sub(r"^```(?:json)?\s*", "", cleaned)
+        cleaned = re.sub(r"\s*```$", "", cleaned)
+    return (cleaned.startswith("{") and cleaned.count("{") > cleaned.count("}")) or (
+        cleaned.startswith("[") and cleaned.count("[") > cleaned.count("]")
+    )
+
+
 def parse_score_from_response(response_text: str) -> float:
     return parse_score_and_rationale(response_text)[0]
 
@@ -498,21 +645,30 @@ def parse_score_and_rationale(response_text: str) -> tuple[float, str]:
         cleaned = re.sub(r"^```(?:json)?\s*", "", cleaned)
         cleaned = re.sub(r"\s*```$", "", cleaned)
 
+    if _looks_like_partial_json_response(cleaned):
+        raise ValueError(
+            "Model response was truncated before completing the JSON score "
+            "payload; the model likely hit its token limit."
+        )
+
     try:
         parsed: Any = json.loads(cleaned)
     except json.JSONDecodeError:
         parsed = None
 
+    def normalize_rationale(value: str) -> str:
+        return re.sub(r"[\r\n]+", " ", str(value)).strip()
+
     score_found = True
     if isinstance(parsed, dict):
         score_value = parsed.get("score")
-        rationale = str(parsed.get("rationale", "")).strip()
+        rationale = normalize_rationale(parsed.get("rationale", ""))
         if score_value is None:
             score_value = -1.0
             score_found = False
         score = float(score_value)
         if score_found and not 0.0 <= score <= 1.0:
-            raise ValueError(f"Scored value is outside the normalized range: {score}")
+            print(f"Scored value is outside the normalized range: {score}")
         return score, rationale
 
     match = re.search(
@@ -534,7 +690,7 @@ def parse_score_and_rationale(response_text: str) -> tuple[float, str]:
             score = float(number_match.group(0))
 
     if score_found and not 0.0 <= score <= 1.0:
-        raise ValueError(f"Scored value is outside the normalized range: {score}")
+        print(f"Scored value is outside the normalized range: {score}")
 
     rationale_match = re.search(
         r'"rationale"\s*:\s*"((?:\\.|[^"\\])*)"',
@@ -542,9 +698,13 @@ def parse_score_and_rationale(response_text: str) -> tuple[float, str]:
         flags=re.IGNORECASE,
     )
     if rationale_match:
-        rationale = bytes(rationale_match.group(1), "utf-8").decode("unicode_escape")
+        rationale = normalize_rationale(
+            bytes(rationale_match.group(1), "utf-8").decode("unicode_escape")
+        )
     else:
-        rationale = bytes(cleaned.strip(), "utf-8").decode("unicode_escape")
+        rationale = normalize_rationale(
+            bytes(cleaned.strip(), "utf-8").decode("unicode_escape")
+        )
     return score, rationale
 
 
@@ -560,6 +720,12 @@ def parse_batch_results(response_text: str) -> dict[int, tuple[float, str]]:
     if cleaned.startswith("```"):
         cleaned = re.sub(r"^```(?:json)?\s*", "", cleaned)
         cleaned = re.sub(r"\s*```$", "", cleaned)
+
+    if _looks_like_partial_json_response(cleaned):
+        raise ValueError(
+            "Batch model response was truncated before completing the JSON "
+            "payload; the model likely hit its token limit."
+        )
 
     try:
         parsed: Any = json.loads(cleaned)
@@ -655,14 +821,10 @@ def call_openrouter_with_details(
     timeout: int = 60,
     variant_source: str | None = None,
 ) -> tuple[float, str]:
-    if not api_key:
-        raise ValueError(
-            "No OpenRouter API key was provided. Set OPENROUTER_API_KEY or "
-            "pass --api-key."
-        )
+    api_key = normalize_api_key(api_key)
 
     content = build_prompt(disease_area, variant, variant_source)
-    # print(content)
+    # print(f"prompt: {content}", flush=True)
     payload = {
         "model": model,
         "messages": [
@@ -672,7 +834,7 @@ def call_openrouter_with_details(
             },
         ],
         "temperature": temperature,
-        "max_tokens": 256,
+        "max_tokens": 4096,
     }
     headers = {
         "Authorization": f"Bearer {api_key}",
@@ -701,7 +863,14 @@ def call_openrouter_with_details(
     if not choices:
         raise RuntimeError(f"OpenRouter returned an empty response: {api_response}")
 
-    message = choices[0].get("message") or {}
+    first_choice = choices[0]
+    if isinstance(first_choice, dict) and first_choice.get("finish_reason") == "length":
+        raise ValueError(
+            "OpenRouter response was truncated because the model hit its token "
+            "limit; retry with a larger max_tokens or shorter prompt."
+        )
+
+    message = first_choice.get("message") or {}
     content = message.get("content")
     text = _extract_openrouter_text(content)
     if not text:
@@ -718,6 +887,12 @@ def call_openrouter_with_details(
                 "Unexpected OpenRouter content format: "
                 f"content={content!r}, full_message={message!r}"
             )
+
+    if _looks_like_partial_json_response(text):
+        raise ValueError(
+            "OpenRouter response was truncated before completing the JSON score "
+            "payload; the model likely hit its token limit."
+        )
 
     return parse_score_and_rationale(text)
 
@@ -749,6 +924,7 @@ def _get_openrouter_json(
     endpoint: str,
     timeout: int = 60,
 ) -> dict[str, Any]:
+    api_key = normalize_api_key(api_key)
     headers = {
         "Authorization": f"Bearer {api_key}",
         "Content-Type": "application/json",
@@ -780,6 +956,7 @@ def _post_openrouter_json(
     payload: dict[str, Any],
     timeout: int = 60,
 ) -> dict[str, Any]:
+    api_key = normalize_api_key(api_key)
     headers = {
         "Authorization": f"Bearer {api_key}",
         "Content-Type": "application/json",
@@ -907,11 +1084,7 @@ def call_openrouter_batch_with_details(
     batch_size: int = 1,
     chunks_per_openrouter_batch: int = 1,
 ) -> dict[int, tuple[float, str]]:
-    if not api_key:
-        raise ValueError(
-            "No OpenRouter API key was provided. Set OPENROUTER_API_KEY or "
-            "pass --api-key."
-        )
+    api_key = normalize_api_key(api_key)
     if batch_size < 1:
         raise ValueError("batch_size must be at least 1.")
     if chunks_per_openrouter_batch < 1:
@@ -1091,6 +1264,7 @@ def score_variants(
     progress_file: Path | None = None,
     output_path: Path | None = None,
     score_source: str = "OPENROUTER",
+    append: bool = False,
 ) -> tuple[list[float], list[str]]:
     def report_progress(
         completed: int,
@@ -1104,11 +1278,13 @@ def score_variants(
             )
             if output_path is not None:
                 write_partial_output_csv(
+                    True,
                     output_path,
                     rows,
                     scores,
                     rationales,
                     score_source,
+                    append=append,
                 )
             next_threshold += progress_interval
         return next_threshold
@@ -1121,16 +1297,13 @@ def score_variants(
             f"(progress every {progress_interval}).",
             progress_file,
         )
-        if output_path is not None:
-            write_partial_output_csv(
-                output_path,
-                rows,
-                scores,
-                rationales,
-                score_source,
-            )
         next_threshold = progress_interval
+        current_row_group: list[dict[str, Any]] = []
+        current_score_group: list[float | None] = []
+        current_rationale_group: list[str | None] = []
+        first_time = True
         for idx, row in enumerate(rows, start=1):
+            current_row_group.append(row)
             last_error: Exception | None = None
             for attempt in range(1, max_retries + 1):
                 try:
@@ -1142,36 +1315,43 @@ def score_variants(
                         temperature,
                         variant_source=variant_source,
                     )
+                    current_score_group.append(float(score))
+                    current_rationale_group.append(rationale)
                     scores[idx - 1] = score
                     rationales[idx - 1] = rationale
-                    next_threshold = report_progress(
-                        sum(1 for value in scores if value is not None),
-                        len(rows),
-                        next_threshold,
-                    )
+                    if len(current_row_group) >= progress_interval or idx == len(rows):
+                        write_partial_output_csv(
+                            first_time,
+                            output_path,
+                            current_row_group,
+                            current_score_group,
+                            current_rationale_group,
+                            score_source,
+                            append=append,
+                        )
+                        first_time = False
+                        current_row_group.clear()
+                        current_score_group.clear()
+                        current_rationale_group.clear()
+                        emit_progress(
+                            f"Progress: {idx} / {len(rows)} variants completed.",
+                            progress_file,
+                        )
                     break
                 except Exception as exc:  # pragma: no cover - fallback path
                     last_error = exc
                     if attempt < max_retries:
                         time.sleep(1.5 * attempt)
+                        print(
+                            f"Error scoring row {idx}: {exc}. Retrying (attempt {attempt}/{max_retries})...",
+                            flush=True,
+                        )
                         continue
                     raise RuntimeError(
                         f"Failed to score row {idx}: {exc}"
                     ) from last_error
         if len(scores) != len(rows):
             raise RuntimeError("Mismatch between row count and scored row count.")
-        emit_progress(
-            f"Completed: {len(scores)} / {len(rows)} variants.",
-            progress_file,
-        )
-        if output_path is not None:
-            write_partial_output_csv(
-                output_path,
-                rows,
-                scores,
-                rationales,
-                score_source,
-            )
         return [float(value) for value in scores], rationales
 
     scores: list[float | None] = [None] * len(rows)
@@ -1183,11 +1363,7 @@ def score_variants(
     )
     if output_path is not None:
         write_partial_output_csv(
-            output_path,
-            rows,
-            scores,
-            rationales,
-            score_source,
+            True, output_path, rows, scores, rationales, score_source, append=append
         )
     next_threshold = progress_interval
 
@@ -1236,6 +1412,7 @@ def score_variants(
                         progress_file=progress_file,
                         output_path=output_path,
                         score_source=score_source,
+                        append=append,
                     )
                     for index, value in enumerate(sub_scores):
                         scores[start + index] = float(value)
@@ -1275,23 +1452,21 @@ def score_variants(
     )
     if output_path is not None:
         write_partial_output_csv(
-            output_path,
-            rows,
-            scores,
-            rationales,
-            score_source,
+            True, output_path, rows, scores, rationales, score_source, append=append
         )
     return [float(value) for value in scores], rationales
 
 
 def write_output_csv(
     input_csv: str,
-    output_path: Path,
-    disease_area: str,
-    api_key: str | None,
-    model: str,
-    temperature: float,
-    max_retries: int,
+    variant_csv: str | Path | None = None,
+    output_path: Path | None = None,
+    exclude_path: Path | None = None,
+    disease_area: str = "GENERAL",
+    api_key: str | None = None,
+    model: str = DEFAULT_MODEL,
+    temperature: float = 0.1,
+    max_retries: int = 3,
     batch_size: int = 1,
     chunks_per_openrouter_batch: int = 1,
     variant_source: str | None = None,
@@ -1299,16 +1474,32 @@ def write_output_csv(
     progress_interval: int = 10,
     api_mode: str = "batch",
     skip_rows: int = 0,
+    output_mode: str = "overwrite",
 ) -> None:
+    if output_path is None:
+        output_path = (
+            variant_csv if isinstance(variant_csv, Path) else Path(str(variant_csv))
+        )
+        variant_csv = None
+
     resolved_api_key = api_key
     if resolved_api_key is None:
         resolved_api_key = os.environ.get("OPENROUTER_API_KEY")
+
+    resolved_api_key = normalize_api_key(resolved_api_key)
 
     if api_mode == "sync":
         batch_size = 1
         chunks_per_openrouter_batch = 1
 
-    fieldnames, rows = read_variant_rows(input_csv, skip_rows=skip_rows)
+    fieldnames, rows = read_variant_rows(
+        input_csv,
+        variant_csv,
+        output_path,
+        exclude_path,
+        skip_rows=skip_rows,
+        output_mode=output_mode,
+    )
     del fieldnames
 
     score_kwargs = {
@@ -1318,6 +1509,7 @@ def write_output_csv(
         "progress_interval": progress_interval,
         "output_path": output_path,
         "score_source": score_source,
+        "append": output_mode == "append",
     }
     supported_kwargs = {}
     try:
@@ -1339,15 +1531,6 @@ def write_output_csv(
     )
     scores, rationales = _coerce_score_result(scoring_result)
 
-    if output_path is not None:
-        write_partial_output_csv(
-            output_path,
-            rows,
-            scores,
-            rationales,
-            score_source,
-        )
-
 
 def main() -> int:
     args = parse_args()
@@ -1361,12 +1544,24 @@ def main() -> int:
     input_csv = Path(args.input_csv).expanduser().resolve()
     if not input_csv.exists():
         raise FileNotFoundError(f"Input CSV not found: {input_csv}")
+    variant_csv = args.variant_csv
+    if variant_csv:
+        variant_path = Path(variant_csv).expanduser().resolve()
+        if not variant_path.exists():
+            raise FileNotFoundError(f"Variant CSV not found: {variant_path}")
+        variant_csv = str(variant_path)
 
     try:
         out_path = resolve_output_path(args.output_name)
+        if args.exclude_name:
+            exclude_path = Path(args.exclude_name)
+        else:
+            exclude_path = None
         write_output_csv(
             str(input_csv),
+            variant_csv,
             out_path,
+            exclude_path,
             disease_area=args.disease_area,
             api_key=args.api_key,
             model=args.model,
@@ -1378,6 +1573,7 @@ def main() -> int:
             score_source=args.score_source,
             api_mode=args.api_mode,
             skip_rows=args.skip_rows,
+            output_mode=args.output_mode,
         )
         return 0
     except Exception as exc:  # pragma: no cover - CLI error path

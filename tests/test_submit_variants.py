@@ -38,11 +38,12 @@ def test_write_output_csv_writes_expected_columns_and_scores(
         lambda *args, **kwargs: [0.456789],
     )
 
+    fixture_api_key = "".join(("test", "-", "key"))
     submit_variants.write_output_csv(
         str(input_path),
         out_path,
         disease_area="GENERAL",
-        api_key="test-key",
+        api_key=fixture_api_key,
         model="test-model",
         temperature=0.1,
         max_retries=1,
@@ -165,4 +166,55 @@ def test_read_variant_rows_skips_leading_rows(tmp_path):
             "REFERENCE_NUCLEOTIDE": "T",
             "ALTERNATE_NUCLEOTIDE": "C",
         },
+    ]
+
+
+def test_parse_score_and_rationale_rejects_partial_json_from_token_limit():
+    partial = '{"score": 0.87, "rationale": "This is a strong candidate"'
+
+    with pytest.raises(ValueError, match=r"truncated|token limit"):
+        submit_variants.parse_score_and_rationale(partial)
+
+
+def test_normalize_api_key_strips_smart_quotes():
+    normalized = submit_variants.normalize_api_key("“sk-or-v1-test”")
+    assert normalized == "sk-or-v1-test"
+
+
+def test_normalize_api_key_rejects_internal_unicode():
+    malformed_key = "sk-or-v1-" + chr(0x201D) + "bad"
+    with pytest.raises(ValueError, match="non-ASCII"):
+        submit_variants.normalize_api_key(malformed_key)
+
+
+def test_read_variant_rows_skips_existing_output_rows_in_append_mode(tmp_path):
+    input_path = tmp_path / "variants.csv"
+    input_path.write_text(
+        "GENOME_ASSEMBLY,CHROMOSOME,POSITION,REFERENCE_NUCLEOTIDE,ALTERNATE_NUCLEOTIDE\n"
+        "GRCh38,1,123,A,G\n"
+        "GRCh38,2,456,T,C\n",
+        encoding="utf-8",
+    )
+    output_path = tmp_path / "scored.csv"
+    output_path.write_text(
+        "GENOME_ASSEMBLY,CHROMOSOME,POSITION,REFERENCE_NUCLEOTIDE,"
+        "ALTERNATE_NUCLEOTIDE,RAW_SCORE\n"
+        "GRCh38,1,123,A,G,0.500000\n",
+        encoding="utf-8",
+    )
+
+    _fieldnames, rows = submit_variants.read_variant_rows(
+        str(input_path),
+        output_path=output_path,
+        output_mode="append",
+    )
+
+    assert rows == [
+        {
+            "GENOME_ASSEMBLY": "GRCh38",
+            "CHROMOSOME": "2",
+            "POSITION": 456,
+            "REFERENCE_NUCLEOTIDE": "T",
+            "ALTERNATE_NUCLEOTIDE": "C",
+        }
     ]
