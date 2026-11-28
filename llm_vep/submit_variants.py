@@ -1552,7 +1552,8 @@ def main() -> int:
         variant_csv = str(variant_path)
 
     try:
-        out_path = resolve_output_path(args.output_name)
+        # out_path = resolve_output_path(args.output_name)
+        out_path = Path(args.output_name)
         if args.exclude_name:
             exclude_path = Path(args.exclude_name)
         else:
