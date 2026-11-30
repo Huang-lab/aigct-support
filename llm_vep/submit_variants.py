@@ -499,10 +499,10 @@ def build_prompt(
 You are a clinical genomics variant prioritization assistant.
 Evaluate the pathogenicity of this single nucleotide variant in the context
 of {disease_context}.
-{source_note}Return a JSON object only, with fields:
+{source_note}Return a short, concise JSON object only containing exactly this field:
   - score: a float between 0.0 and 1.0, where 0.0 is benign or
     non-pathogenic and 1.0 is highly pathogenic.
-  - rationale: a brief string explaining the core reasoning in one sentence.
+Do not include rationale, reasoning, or any additional fields.
 
 Critical coding-region instruction:
 {coding_instruction}

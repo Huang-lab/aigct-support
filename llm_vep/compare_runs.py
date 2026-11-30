@@ -9,7 +9,7 @@ import math
 from collections import Counter
 from itertools import combinations
 from pathlib import Path
-from typing import Iterable
+from typing import Iterable, Tuple
 
 DEFAULT_SCORE_COLUMN = "RAW_SCORE"
 DEFAULT_VARIANT_COLUMNS = [
@@ -96,13 +96,18 @@ def pearson_correlation(xs: list[float], ys: list[float]) -> float:
 
 def pairwise_metrics(
     scores_a: dict[str, float], scores_b: dict[str, float], tolerance: float
-) -> dict[str, float | int | dict[float, int]]:
+) -> Tuple[dict[str, float | int | dict[float, int]], list[dict[str, float]]]:
     shared = sorted(set(scores_a) & set(scores_b))
     if not shared:
         raise ValueError("No shared variants between the two runs.")
 
     vals_a = [scores_a[k] for k in shared]
     vals_b = [scores_b[k] for k in shared]
+
+    averaged_scores = [
+        {"variant_id": k, "score": round((scores_a[k] + scores_b[k]) / 2, 4)}
+        for k in shared
+    ]
 
     deltas = [abs(a - b) for a, b in zip(vals_a, vals_b)]
     within = sum(1 for d in deltas if d <= tolerance) / len(deltas)
@@ -129,20 +134,23 @@ def pairwise_metrics(
         "pearson_r": pearson_correlation(vals_a, vals_b),
         "frac_within_tolerance": within,
         "value_counts": value_counts,
-    }
+    }, averaged_scores
 
 
 def compare_runs(
     paths: list[str], score_column: str = DEFAULT_SCORE_COLUMN, tolerance: float = 0.05
-) -> list[dict[str, object]]:
+) -> tuple[list[dict[str, object]], list[dict[str, float | str]]]:
     runs = [
         {"name": Path(p).name, "path": p, "scores": read_run_csv(p, score_column)}
         for p in paths
     ]
 
     summaries: list[dict[str, object]] = []
+    averaged_scores: list[dict[str, float | str]] = []
     for left, right in combinations(runs, 2):
-        metrics = pairwise_metrics(left["scores"], right["scores"], tolerance)
+        metrics, pairwise_averages = pairwise_metrics(
+            left["scores"], right["scores"], tolerance
+        )
         summaries.append(
             {
                 "run_a": left["name"],
@@ -150,8 +158,9 @@ def compare_runs(
                 **metrics,
             }
         )
+        averaged_scores.extend(pairwise_averages)
 
-    return summaries
+    return summaries, averaged_scores
 
 
 def write_summary_csv(path: str, rows: list[dict[str, object]]) -> None:
@@ -203,6 +212,11 @@ def parse_args() -> argparse.Namespace:
         default=None,
         help="Optional CSV file to write the comparison summary to.",
     )
+    parser.add_argument(
+        "--output-averaged",
+        default=None,
+        help="Optional CSV file to write the averaged scores to.",
+    )
     return parser.parse_args()
 
 
@@ -211,7 +225,7 @@ def main() -> int:
     if len(args.files) < 2:
         raise SystemExit("Provide at least two CSV files to compare.")
 
-    rows = compare_runs(
+    rows, averaged_scores = compare_runs(
         args.files, score_column=args.score_column, tolerance=args.tolerance
     )
 
@@ -232,6 +246,21 @@ def main() -> int:
     if args.output:
         write_summary_csv(args.output, rows)
         print(f"Wrote comparison summary to {args.output}")
+    if args.output_averaged:
+        averaged_output_path = Path(args.output_averaged)
+        fieldnames = DEFAULT_VARIANT_COLUMNS + [DEFAULT_SCORE_COLUMN]
+        with averaged_output_path.open("w", newline="", encoding="utf-8") as handle:
+            writer = csv.DictWriter(handle, fieldnames=fieldnames)
+            writer.writeheader()
+            for row in averaged_scores:
+                components = str(row["variant_id"]).split(":", 4)
+                output_row = {
+                    column: components[index] if index < len(components) else ""
+                    for index, column in enumerate(DEFAULT_VARIANT_COLUMNS)
+                }
+                output_row[DEFAULT_SCORE_COLUMN] = row["score"]
+                writer.writerow(output_row)
+        print(f"Wrote averaged scores to {args.output_averaged}")
 
     return 0
 
