@@ -20,6 +20,6 @@ echo "started" `date`
 
 export PYTHONUNBUFFERED=1
 
-python -u llm_vep/submit_variants.py $DATA/aigct/data/$TASK/variant_effect_label.csv $DATA/aigct/data/variant.csv $DATA/aigct/llm_vep_out/${TASK}_claude_sonnet_55_1.csv  --disease-area "$DISEASE_AREA"  --model anthropic/claude-sonnet-5.5 --temperature 0.1 --batch-size 1 --score-source ANCLSON55 --chunks-per-openrouter-batch 1 --api-mode sync --output-mode $OUT_MODE
+python -u llm_vep/submit_variants.py $DATA/aigct/data/$TASK/variant_effect_label.csv $DATA/aigct/data/variant.csv $DATA/aigct/llm_vep_out/${TASK}_claude_sonnet_55_{OUT_SUFFIX}.csv  --disease-area "$DISEASE_AREA"  --model anthropic/claude-sonnet-5.5 --temperature 0.1 --batch-size 1 --score-source ANCLSON55 --chunks-per-openrouter-batch 1 --api-mode sync --output-mode $OUT_MODE
 
 echo "finished" `date`
