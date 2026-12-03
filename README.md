@@ -9,8 +9,8 @@ Python 3.10 or newer is required.
 ```bash
 git clone <repository-url>
 cd aigct-support
-python3 -m venv .venv
-source .venv/bin/activate
+python3 -m venv .venv_aigs
+source .venv_aigs/bin/activate
 python -m pip install --upgrade pip
 python -m pip install -e '.[dev]'
 ```
