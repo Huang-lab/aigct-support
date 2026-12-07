@@ -91,7 +91,37 @@ def pearson_correlation(xs: list[float], ys: list[float]) -> float:
 
     if den_x == 0.0 or den_y == 0.0:
         return float("nan")
-    return num / (den_x * den_y)
+    correlation = num / (den_x * den_y)
+    if abs(correlation) >= 1.0 - 1e-12:
+        return math.copysign(1.0, correlation)
+    return max(-1.0, min(1.0, correlation))
+
+
+def average_ranks(values: list[float]) -> list[float]:
+    """Convert values to ranks (1-based), assigning average ranks to ties."""
+    sorted_positions = sorted(range(len(values)), key=values.__getitem__)
+    ranks = [0.0] * len(values)
+    index = 0
+
+    while index < len(sorted_positions):
+        end = index + 1
+        value = values[sorted_positions[index]]
+        while end < len(sorted_positions) and values[sorted_positions[end]] == value:
+            end += 1
+
+        average_rank = ((index + 1) + end) / 2.0
+        for position in sorted_positions[index:end]:
+            ranks[position] = average_rank
+        index = end
+
+    return ranks
+
+
+def spearman_correlation(xs: list[float], ys: list[float]) -> float:
+    """Calculate Spearman rank correlation, including average ranks for ties."""
+    if len(xs) != len(ys) or len(xs) < 2:
+        return float("nan")
+    return pearson_correlation(average_ranks(xs), average_ranks(ys))
 
 
 def pairwise_metrics(
@@ -132,6 +162,7 @@ def pairwise_metrics(
         ),
         "max_abs_delta": max(deltas),
         "pearson_r": pearson_correlation(vals_a, vals_b),
+        "spearman_rho": spearman_correlation(vals_a, vals_b),
         "frac_within_tolerance": within,
         "value_counts": value_counts,
     }, averaged_scores
@@ -174,6 +205,7 @@ def write_summary_csv(path: str, rows: list[dict[str, object]]) -> None:
         "median_abs_delta",
         "max_abs_delta",
         "pearson_r",
+        "spearman_rho",
         "frac_within_tolerance",
         "value_counts",
     ]
@@ -239,6 +271,7 @@ def main() -> int:
         print(f"median_abs_delta: {row['median_abs_delta']:.6f}")
         print(f"max_abs_delta: {row['max_abs_delta']:.6f}")
         print(f"pearson_r: {row['pearson_r']:.6f}")
+        print(f"spearman_rho: {row['spearman_rho']:.6f}")
         print(f"frac_within_tolerance: {row['frac_within_tolerance']:.6f}")
         print(f"value_counts: {row['value_counts']}")
         print()

@@ -824,7 +824,7 @@ def call_openrouter_with_details(
     api_key = normalize_api_key(api_key)
 
     content = build_prompt(disease_area, variant, variant_source)
-    # print(f"prompt: {content}", flush=True)
+    print(f"prompt: {content}", flush=True)
     payload = {
         "model": model,
         "messages": [
