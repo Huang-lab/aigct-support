@@ -824,7 +824,7 @@ def call_openrouter_with_details(
     api_key = normalize_api_key(api_key)
 
     content = build_prompt(disease_area, variant, variant_source)
-    print(f"prompt: {content}", flush=True)
+    # print(f"prompt: {content}", flush=True)
     payload = {
         "model": model,
         "messages": [
@@ -834,7 +834,7 @@ def call_openrouter_with_details(
             },
         ],
         "temperature": temperature,
-        "max_tokens": 4096,
+        "max_tokens": 4096,  # 4096,
     }
     headers = {
         "Authorization": f"Bearer {api_key}",
