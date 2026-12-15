@@ -8,14 +8,10 @@
 
 ## Run order
 
-| Step | Script | Input | Output |
-|---|---|---|---|
-| 01 | `steps/01_cohort.py` | raw extract | cohort table |
-| 02 | | | |
-
 ```sh
 pip install -e '.[dev]'
-python steps/01_cohort.py --config config/example.yaml
+python llm_vep/submit_variants.py --help
+python llm_vep/compare_runs.py --help
 ```
 
 ## Layout

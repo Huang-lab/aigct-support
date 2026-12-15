@@ -12,7 +12,7 @@ Unsure? It's a project. Don't rename existing repos.
 
 - No spaces or shell metacharacters. A directory named `SingleCell|-Arshiya/` breaks unquoted scripts; some tools won't create it.
 - Spell-check directory names - `SubcellularExpressionPatern/` propagates into every path and figure caption.
-- Numbered steps: `01_cohort.py`. `snake_case` everywhere.
+- Numbered steps: `01_cohort.py`.
 - Never commit `tmp.*`, `scratch.*`, `Untitled*`.
 
 ## Commits

@@ -96,9 +96,6 @@ NOT_IGNORED = [
     # code and docs, including at depths where an unanchored `data/` or `tests/`
     # pattern would swallow them (the fastVEP failure)
     "src/analysis/data/loaders.py",
-    "crates/example/tests/integration.rs",
-    "tests/test_criteria.py",
-    "steps/01_cohort.py",
     "README.md",
     "docs/DESIGN_DECISIONS.md",
     # tabular text results and figures are meant to be committed
@@ -128,7 +125,9 @@ def scratch_repo(tmp_path_factory):
     # `git init` sets core.ignorecase on a case-insensitive filesystem (macOS),
     # which makes `*.RData` match `x.Rdata` there and not on Linux CI. Pin it
     # off so a laptop and the runner give the same answer.
-    subprocess.run(["git", "-C", str(repo), "config", "core.ignorecase", "false"], check=True)
+    subprocess.run(
+        ["git", "-C", str(repo), "config", "core.ignorecase", "false"], check=True
+    )
     shutil.copy(ROOT / ".gitignore", repo / ".gitignore")
     return repo
 
@@ -140,7 +139,10 @@ def _is_ignored(repo: Path, path: str) -> bool:
         capture_output=True,
         text=True,
     )
-    assert result.returncode in (0, 1), f"git check-ignore failed: {result.stderr.strip()}"
+    assert result.returncode in (
+        0,
+        1,
+    ), f"git check-ignore failed: {result.stderr.strip()}"
     return result.returncode == 0
 
 

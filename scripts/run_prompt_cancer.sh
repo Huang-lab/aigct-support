@@ -2,5 +2,7 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 export TASK=CANCER
 export DISEASE_AREA="cancer"
 export OUT_MODE=append
-export OUT_SUFFIX=2
+export OUT_SUFFIX=claude_sonnet_55_1
+export SCORE_SOURCE=ANCLSON55
+export MODEL=anthropic/claude-sonnet-5.5
 . $SCRIPT_DIR/run_prompt.sh

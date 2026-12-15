@@ -1,10 +1,10 @@
 # LLM VEP scoring
 
-This helper submits a CSV of single-point variants to OpenRouter and asks the model to return a normalized pathogenicity score between 0.0 and 1.0.
+The `llm_vep` tools submit single-nucleotide variants to OpenRouter and compare repeated scoring runs.
 
 ## Required input columns
 
-The input CSV must include:
+Both scoring input and comparison CSV files must contain:
 
 - `GENOME_ASSEMBLY`
 - `CHROMOSOME`
@@ -12,56 +12,79 @@ The input CSV must include:
 - `REFERENCE_NUCLEOTIDE`
 - `ALTERNATE_NUCLEOTIDE`
 
-It may include additional columns; they are preserved in the output file.
-
 ## Installation
-
-clone the repository: https://github.com/Huang-lab/aigct-support
-
-After cloning:
 
 ```bash
 cd aigct-support
-python3 -m venv .venv
-source .venv/bin/activate
+python3 -m venv .venv_aigcts
+source .venv_aigcts/bin/activate
 python -m pip install --upgrade pip
 python -m pip install -e '.[dev]'
 ```
 
-
-
-## Usage
-
-Install the aigct data repository directory tree installed in some directory which
-we will call $AIGCT_DATA. In the example below we will be running against the
-variants in the CLINVAR task.
+Set an API key only in the local shell or environment:
 
 ```bash
-export OPENROUTER_API_KEY="your_api_key_here"
-
-python llm_vep/submit_variants.py $AIGCT_DATA/data/CLINVAR/variant_effect_label.csv $AIGCT_DATA/data/variant.csv scored_variants1.csv --model anthropic/claude-sonnet-5.5 --temperature 0.1 --batch-size 1 --score-source ANCLSON55 --chunks-per-openrouter-batch 1 --api-mode sync --output-mode overwrite
+export OPENROUTER_API_KEY="your-key"
 ```
 
-The script writes to a subdirectory off the current directory. In this case to:
+## Submit variants
 
-```text
-llm_vep/data/scored_variants.csv
+```bash
+python llm_vep/submit_variants.py \
+  variants.csv \
+  variant_metadata.csv \
+  scored_variants.csv \
+  --disease-area CANCER \
+  --model openai/gpt-4o-mini \
+  --temperature 0.1 \
+  --api-mode sync \
+  --batch-size 1 \
+  --score-source OPENROUTER \
+  --output-mode overwrite
 ```
 
-The output CSV contains the same input columns plus a final `score` column.
+The first positional argument is the variants to score. The second positional argument is the metadata CSV to merge by genomic coordinates. The third positional argument is the output path.
 
-The program takes other command line parameters and other values for the parameters specified above but they have not been tested so be wary.
+Important options:
 
+- `--disease-area`: disease context, such as `GENERAL` or `CANCER`
+- `--model`: OpenRouter model name
+- `--temperature`: model sampling temperature
+- `--api-mode`: `sync` or `batch`
+- `--batch-size`: variants per prompt chunk
+- `--chunks-per-openrouter-batch`: prompt chunks per batch API call
+- `--skip-rows`: leading data rows to skip
+- `--variant-source`: source description included in prompts
+- `--score-source`: source label in `SCORE_SOURCE`
+- `--exclude-name`: CSV containing variants to exclude
+- `--output-mode`: `overwrite` or `append`
 
-## Some Optional arguments
+The output contains genomic coordinates and normalized scores in `RAW_SCORE` and `RANK_SCORE`. Available metadata such as `RS_DBSNP` and `RATIONALE` is included when present.
 
-- `--disease-area`: set to `GENERAL` or a disease context such as `CANCER`.
-- `--model`: OpenRouter model name (defaults to `openai/gpt-4o-mini`).
-- `--temperature`: sampling temperature.
-- `--api-key`: pass the API key directly instead of using the environment variable.
+All variants are treated as single-point substitutions, and all valid scores should be normalized to the range `[0, 1]`.
 
-## Notes
+## Compare repeated runs
 
-- All variants are treated as single-point substitutions.
-- The output score is normalized to the range `[0, 1]`.
-- The script preserves the input columns and appends `score` as the last column.
+```bash
+python llm_vep/compare_runs.py \
+  run1.csv run2.csv run3.csv \
+  --score-column RAW_SCORE \
+  --tolerance 0.05 \
+  --output comparison_summary.csv \
+  --output-averaged averaged_scores.csv
+```
+
+Variants are matched by genomic coordinates. For every pair of runs, the summary reports:
+
+- shared variant count
+- count of `-1.0` scores
+- mean, median, and maximum absolute delta
+- Pearson correlation in `pearson_r`
+- Spearman rank correlation in `spearman_rho`, including average ranks for ties
+- fraction within the `--tolerance` threshold
+- distinct score value counts
+
+The `--output-averaged` file writes the per-variant mean of every pair's scores.
+
+Run either script with `--help` for the complete option list.
