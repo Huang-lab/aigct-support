@@ -7,10 +7,11 @@ import argparse
 import csv
 import math
 from collections import Counter
+from collections.abc import Iterable
 from itertools import combinations
 from pathlib import Path
-from typing import Iterable, Tuple
 
+NO_SCORE = -1.0
 DEFAULT_SCORE_COLUMN = "RAW_SCORE"
 DEFAULT_VARIANT_COLUMNS = [
     "GENOME_ASSEMBLY",
@@ -29,9 +30,7 @@ def normalize_fieldnames(fieldnames: Iterable[str]) -> dict[str, str]:
     return {canonical_name(field): field for field in fieldnames}
 
 
-def read_run_csv(
-    path: str, score_column: str = DEFAULT_SCORE_COLUMN
-) -> dict[str, float]:
+def read_run_csv(path: str, score_column: str = DEFAULT_SCORE_COLUMN) -> dict[str, float]:
     """Read a scoring CSV and return a mapping of variant_id -> score."""
     csv_path = Path(path)
     with csv_path.open("r", newline="", encoding="utf-8") as handle:
@@ -40,15 +39,9 @@ def read_run_csv(
             raise ValueError(f"{path} is missing a header row.")
 
         field_map = normalize_fieldnames(reader.fieldnames)
-        missing = [
-            col
-            for col in DEFAULT_VARIANT_COLUMNS
-            if canonical_name(col) not in field_map
-        ]
+        missing = [col for col in DEFAULT_VARIANT_COLUMNS if canonical_name(col) not in field_map]
         if missing:
-            raise ValueError(
-                f"{path} is missing required columns: {', '.join(missing)}"
-            )
+            raise ValueError(f"{path} is missing required columns: {', '.join(missing)}")
 
         score_key = canonical_name(score_column)
         if score_key not in field_map:
@@ -64,6 +57,8 @@ def read_run_csv(
                 for col in DEFAULT_VARIANT_COLUMNS
             ]
             variant_id = ":".join(variant_parts)
+            if variant_id in scores:
+                raise ValueError(f"Duplicate variant {variant_id} in {path}.")
             raw_value = row.get(field_map[score_key], "")
             if raw_value in (None, ""):
                 raise ValueError(f"Missing score for variant {variant_id} in {path}.")
@@ -73,6 +68,10 @@ def read_run_csv(
                 raise ValueError(
                     f"Non-numeric score '{raw_value}' for variant {variant_id} in {path}."
                 ) from exc
+            if not math.isfinite(score):
+                raise ValueError(
+                    f"Non-finite score '{raw_value}' for variant {variant_id} in {path}."
+                )
             scores[variant_id] = score
 
     return scores
@@ -85,7 +84,7 @@ def pearson_correlation(xs: list[float], ys: list[float]) -> float:
     mean_x = sum(xs) / len(xs)
     mean_y = sum(ys) / len(ys)
 
-    num = sum((x - mean_x) * (y - mean_y) for x, y in zip(xs, ys))
+    num = sum((x - mean_x) * (y - mean_y) for x, y in zip(xs, ys, strict=True))
     den_x = math.sqrt(sum((x - mean_x) ** 2 for x in xs))
     den_y = math.sqrt(sum((y - mean_y) ** 2 for y in ys))
 
@@ -126,61 +125,100 @@ def spearman_correlation(xs: list[float], ys: list[float]) -> float:
 
 def pairwise_metrics(
     scores_a: dict[str, float], scores_b: dict[str, float], tolerance: float
-) -> Tuple[dict[str, float | int | dict[float, int]], list[dict[str, float]]]:
+) -> tuple[dict[str, float | int | dict[float, int]], list[dict[str, float | str]]]:
     shared = sorted(set(scores_a) & set(scores_b))
     if not shared:
         raise ValueError("No shared variants between the two runs.")
 
-    vals_a = [scores_a[k] for k in shared]
-    vals_b = [scores_b[k] for k in shared]
+    union_count = len(set(scores_a) | set(scores_b))
+    minus_one_count = sum(1 for k in shared if scores_a[k] == NO_SCORE or scores_b[k] == NO_SCORE)
+    valid_shared = [k for k in shared if scores_a[k] != NO_SCORE and scores_b[k] != NO_SCORE]
+    vals_a = [scores_a[k] for k in valid_shared]
+    vals_b = [scores_b[k] for k in valid_shared]
 
-    averaged_scores = [
-        {"variant_id": k, "score": round((scores_a[k] + scores_b[k]) / 2, 4)}
-        for k in shared
+    averaged_scores: list[dict[str, float | str]] = [
+        {"variant_id": k, "score": round((scores_a[k] + scores_b[k]) / 2.0, 6)}
+        for k in valid_shared
     ]
 
-    deltas = [abs(a - b) for a, b in zip(vals_a, vals_b)]
-    within = sum(1 for d in deltas if d <= tolerance) / len(deltas)
-    minus_one_count = sum(
-        1 for k in shared if scores_a[k] == -1.0 or scores_b[k] == -1.0
-    )
+    if valid_shared:
+        deltas = [abs(a - b) for a, b in zip(vals_a, vals_b, strict=True)]
+        sorted_deltas = sorted(deltas)
+        mid = len(sorted_deltas) // 2
+        median_delta = (
+            sorted_deltas[mid]
+            if len(sorted_deltas) % 2
+            else (sorted_deltas[mid - 1] + sorted_deltas[mid]) / 2.0
+        )
+        mean_delta = sum(deltas) / len(deltas)
+        max_delta = max(deltas)
+        within = sum(1 for d in deltas if d <= tolerance) / len(deltas)
+        pearson = pearson_correlation(vals_a, vals_b)
+        spearman = spearman_correlation(vals_a, vals_b)
+    else:
+        mean_delta = float("nan")
+        median_delta = float("nan")
+        max_delta = float("nan")
+        within = float("nan")
+        pearson = float("nan")
+        spearman = float("nan")
 
-    # Count occurrences of each distinct value across both lists.
-    value_counts = dict(sorted(Counter(vals_a + vals_b).items()))
+    shared_values = [scores_a[k] for k in shared] + [scores_b[k] for k in shared]
+    value_counts = dict(sorted(Counter(shared_values).items()))
 
     return {
+        "run_a_variants": len(scores_a),
+        "run_b_variants": len(scores_b),
+        "union_variants": union_count,
         "shared_variants": len(shared),
+        "valid_shared_variants": len(valid_shared),
         "num_minus_one_variants": minus_one_count,
-        "mean_abs_delta": sum(deltas) / len(deltas),
-        "median_abs_delta": (
-            sorted(deltas)[len(deltas) // 2]
-            if len(deltas) % 2
-            else (
-                sorted(deltas)[len(deltas) // 2 - 1] + sorted(deltas)[len(deltas) // 2]
-            )
-            / 2
-        ),
-        "max_abs_delta": max(deltas),
-        "pearson_r": pearson_correlation(vals_a, vals_b),
-        "spearman_rho": spearman_correlation(vals_a, vals_b),
+        "mean_abs_delta": mean_delta,
+        "median_abs_delta": median_delta,
+        "max_abs_delta": max_delta,
+        "pearson_r": pearson,
+        "spearman_rho": spearman,
         "frac_within_tolerance": within,
         "value_counts": value_counts,
     }, averaged_scores
 
 
+def average_across_runs(runs: list[dict[str, object]]) -> list[dict[str, float | str]]:
+    """Compute one replicate-averaged score per unique variant across all runs, excluding NO_SCORE."""
+    all_variant_ids = sorted(
+        {vid for run in runs for vid in run["scores"]}  # type: ignore[attr-defined]
+    )
+    averaged: list[dict[str, float | str]] = []
+    for vid in all_variant_ids:
+        valid_values = [
+            float(run["scores"][vid])  # type: ignore[index]
+            for run in runs
+            if vid in run["scores"] and run["scores"][vid] != NO_SCORE  # type: ignore[operator,index]
+        ]
+        if not valid_values:
+            continue
+        averaged.append(
+            {
+                "variant_id": vid,
+                "score": round(sum(valid_values) / len(valid_values), 6),
+            }
+        )
+    return averaged
+
+
 def compare_runs(
     paths: list[str], score_column: str = DEFAULT_SCORE_COLUMN, tolerance: float = 0.05
 ) -> tuple[list[dict[str, object]], list[dict[str, float | str]]]:
-    runs = [
-        {"name": Path(p).name, "path": p, "scores": read_run_csv(p, score_column)}
-        for p in paths
+    runs: list[dict[str, object]] = [
+        {"name": Path(p).name, "path": p, "scores": read_run_csv(p, score_column)} for p in paths
     ]
 
     summaries: list[dict[str, object]] = []
-    averaged_scores: list[dict[str, float | str]] = []
     for left, right in combinations(runs, 2):
-        metrics, pairwise_averages = pairwise_metrics(
-            left["scores"], right["scores"], tolerance
+        metrics, _pairwise_averages = pairwise_metrics(
+            left["scores"],  # type: ignore[arg-type]
+            right["scores"],  # type: ignore[arg-type]
+            tolerance,
         )
         summaries.append(
             {
@@ -189,8 +227,8 @@ def compare_runs(
                 **metrics,
             }
         )
-        averaged_scores.extend(pairwise_averages)
 
+    averaged_scores = average_across_runs(runs)
     return summaries, averaged_scores
 
 
@@ -199,7 +237,11 @@ def write_summary_csv(path: str, rows: list[dict[str, object]]) -> None:
     fieldnames = [
         "run_a",
         "run_b",
+        "run_a_variants",
+        "run_b_variants",
+        "union_variants",
         "shared_variants",
+        "valid_shared_variants",
         "num_minus_one_variants",
         "mean_abs_delta",
         "median_abs_delta",
@@ -214,6 +256,35 @@ def write_summary_csv(path: str, rows: list[dict[str, object]]) -> None:
         writer.writeheader()
         for row in rows:
             writer.writerow({k: row.get(k, "") for k in fieldnames})
+
+
+def write_averaged_csv(
+    path: str,
+    averaged_scores: list[dict[str, float | str]],
+    score_column: str = DEFAULT_SCORE_COLUMN,
+    score_source: str = "AVERAGED",
+) -> None:
+    averaged_output_path = Path(path)
+    requested_col = canonical_name(score_column)
+    fieldnames = [*DEFAULT_VARIANT_COLUMNS, "SCORE_SOURCE", "RAW_SCORE", "RANK_SCORE"]
+    if requested_col not in fieldnames:
+        fieldnames.append(requested_col)
+    with averaged_output_path.open("w", newline="", encoding="utf-8") as handle:
+        writer = csv.DictWriter(handle, fieldnames=fieldnames)
+        writer.writeheader()
+        for row in averaged_scores:
+            components = str(row["variant_id"]).split(":", 4)
+            output_row: dict[str, str] = {
+                column: components[index] if index < len(components) else ""
+                for index, column in enumerate(DEFAULT_VARIANT_COLUMNS)
+            }
+            formatted = f"{float(row['score']):.6f}"
+            output_row["SCORE_SOURCE"] = score_source
+            output_row["RAW_SCORE"] = formatted
+            output_row["RANK_SCORE"] = formatted
+            if requested_col not in {"RAW_SCORE", "RANK_SCORE"}:
+                output_row[requested_col] = formatted
+            writer.writerow(output_row)
 
 
 def parse_args() -> argparse.Namespace:
@@ -263,9 +334,11 @@ def main() -> int:
 
     print("Comparison summary")
     for row in rows:
-        print(f"run_a: {row['run_a']}")
-        print(f"run_b: {row['run_b']}")
+        print(f"run_a: {row['run_a']} ({row['run_a_variants']} variants)")
+        print(f"run_b: {row['run_b']} ({row['run_b_variants']} variants)")
+        print(f"union_variants: {row['union_variants']}")
         print(f"shared_variants: {row['shared_variants']}")
+        print(f"valid_shared_variants: {row['valid_shared_variants']}")
         print(f"num_minus_one_variants: {row['num_minus_one_variants']}")
         print(f"mean_abs_delta: {row['mean_abs_delta']:.6f}")
         print(f"median_abs_delta: {row['median_abs_delta']:.6f}")
@@ -280,19 +353,7 @@ def main() -> int:
         write_summary_csv(args.output, rows)
         print(f"Wrote comparison summary to {args.output}")
     if args.output_averaged:
-        averaged_output_path = Path(args.output_averaged)
-        fieldnames = DEFAULT_VARIANT_COLUMNS + [DEFAULT_SCORE_COLUMN]
-        with averaged_output_path.open("w", newline="", encoding="utf-8") as handle:
-            writer = csv.DictWriter(handle, fieldnames=fieldnames)
-            writer.writeheader()
-            for row in averaged_scores:
-                components = str(row["variant_id"]).split(":", 4)
-                output_row = {
-                    column: components[index] if index < len(components) else ""
-                    for index, column in enumerate(DEFAULT_VARIANT_COLUMNS)
-                }
-                output_row[DEFAULT_SCORE_COLUMN] = row["score"]
-                writer.writerow(output_row)
+        write_averaged_csv(args.output_averaged, averaged_scores, score_column=args.score_column)
         print(f"Wrote averaged scores to {args.output_averaged}")
 
     return 0

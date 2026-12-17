@@ -1,4 +1,3 @@
-import submit_variants
 import pandas as pd
 
 input_path = "../aigct_data1/repo1/data/ADRD/variant_effect_label.csv"

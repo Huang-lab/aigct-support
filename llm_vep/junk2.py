@@ -2,7 +2,6 @@ from pathlib import Path
 
 import pandas as pd
 
-
 data_dir = Path(__file__).resolve().parent / "data"
 input_path = data_dir / "clinvar_prompts_90pct.jsonl"
 output_path = data_dir / "clinvar_prompts_90pct.csv"
