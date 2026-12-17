@@ -125,9 +125,7 @@ def scratch_repo(tmp_path_factory):
     # `git init` sets core.ignorecase on a case-insensitive filesystem (macOS),
     # which makes `*.RData` match `x.Rdata` there and not on Linux CI. Pin it
     # off so a laptop and the runner give the same answer.
-    subprocess.run(
-        ["git", "-C", str(repo), "config", "core.ignorecase", "false"], check=True
-    )
+    subprocess.run(["git", "-C", str(repo), "config", "core.ignorecase", "false"], check=True)
     shutil.copy(ROOT / ".gitignore", repo / ".gitignore")
     return repo
 
