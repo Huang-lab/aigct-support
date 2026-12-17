@@ -7,15 +7,17 @@ import argparse
 import csv
 import inspect
 import json
+import math
 import os
 import re
 import sys
 import time
 import traceback
 from pathlib import Path
-import pandas as pd
-from typing import Any, Tuple
+from typing import Any
 from urllib import error, request
+
+import pandas as pd
 
 DEFAULT_MODEL = "openai/gpt-4o-mini"
 DEFAULT_ENDPOINT = "https://openrouter.ai/api/v1/chat/completions"
@@ -41,16 +43,68 @@ OUTPUT_COLUMNS = [
 ]
 
 VARIANT_CSV_PATH = (
-    Path(__file__).resolve().parent.parent.parent
-    / "aigct_data1"
-    / "repo1"
-    / "data"
-    / "variant.csv"
+    Path(__file__).resolve().parent.parent.parent / "aigct_data1" / "repo1" / "data" / "variant.csv"
 )
+
+
+NO_SCORE = -1.0
+_WRITE_CALL_COUNT = 0
+_OPTIONAL_METADATA_COLUMNS = [
+    "RS_DBSNP",
+    "GENE_SYMBOL",
+    "ENSEMBL_TRANSCRIPT_ID",
+    "REFERENCE_AMINO_ACID",
+    "ALTERNATE_AMINO_ACID",
+    "AMINO_ACID_POSITION",
+    "CONSEQUENCE",
+    "VEP_CONSEQUENCE",
+    "MOST_SEVERE_CONSEQUENCE",
+    "EFFECT",
+    "ANNOTATION",
+    "IMPACT",
+    "PROTEIN_CHANGE",
+    "AA_CHANGE",
+    "GENE",
+    "GENE_NAME",
+    "TRANSCRIPT",
+    "EXON",
+    "INTRON",
+]
 
 
 def canonical_name(key: str) -> str:
     return key.strip().upper().replace(" ", "_")
+
+
+def _clean_cell(value: Any, *, integer_like: bool = False) -> str:
+    """Convert CSV/DataFrame cell values to clean strings, turning NaN/None into ''."""
+    if value is None:
+        return ""
+    try:
+        if pd.isna(value):
+            return ""
+    except (TypeError, ValueError):
+        pass
+    if isinstance(value, float) and integer_like and value.is_integer():
+        return str(int(value))
+    text = str(value).strip()
+    if integer_like and re.fullmatch(r"[+-]?\d+\.0+", text):
+        return text.split(".", 1)[0]
+    return text
+
+
+def _checked_score(value: Any) -> float:
+    """Return `value` as a finite float in [0.0, 1.0]; raise ValueError otherwise."""
+    if isinstance(value, bool):
+        raise ValueError(f"Score is a boolean, not a number: {value!r}")
+    if not isinstance(value, (int, float, str)):
+        raise ValueError(f"Score must be numeric, got {type(value).__name__}: {value!r}")
+    if isinstance(value, str) and not value.strip():
+        raise ValueError("Score string is empty.")
+    score = float(value)
+    if not math.isfinite(score) or not 0.0 <= score <= 1.0:
+        raise ValueError(f"Scored value is outside the normalized range: {score}")
+    return score
 
 
 def normalize_api_key(api_key: str | None) -> str:
@@ -58,7 +112,7 @@ def normalize_api_key(api_key: str | None) -> str:
     if api_key is None:
         raise ValueError("No OpenRouter API key was provided.")
 
-    key = api_key.strip().strip("\"'“”‘’")
+    key = api_key.strip().strip("\"'“”\u2018\u2019")
     if not key:
         raise ValueError("No OpenRouter API key was provided.")
     if not key.isascii():
@@ -102,9 +156,7 @@ def parse_args() -> argparse.Namespace:
             "The output CSV is written to llm_vep/data/<output_filename>.csv."
         )
     )
-    parser.add_argument(
-        "input_csv", help="Path to the input CSV file containing variant records."
-    )
+    parser.add_argument("input_csv", help="Path to the input CSV file containing variant records.")
     parser.add_argument(
         "variant_csv",
         help="CSV containing variant metadata to merge by genomic coordinates.",
@@ -148,10 +200,7 @@ def parse_args() -> argparse.Namespace:
         "--api-mode",
         choices=["sync", "batch"],
         default="sync",
-        help=(
-            "Use the synchronous chat endpoint or the OpenRouter batch API. "
-            "Default: batch."
-        ),
+        help=("Use the synchronous chat endpoint or the OpenRouter batch API. Default: sync."),
     )
     parser.add_argument(
         "--batch-size",
@@ -208,9 +257,7 @@ def resolve_output_path(output_name: str) -> Path:
 
     candidate = Path(output_name)
     if candidate.name != output_name:
-        raise ValueError(
-            "Use a file name only; output is always written under llm_vep/data/."
-        )
+        raise ValueError("Use a file name only; output is always written under llm_vep/data/.")
 
     output_dir = Path(__file__).resolve().parent / "data"
     output_dir.mkdir(parents=True, exist_ok=True)
@@ -231,46 +278,63 @@ def write_partial_output_csv(
     score_source: str,
     append: bool = False,
 ) -> None:
+    global _WRITE_CALL_COUNT
     has_meta = any(
-        row.get("RS_DBSNP", "") or (rationale or "")
-        for row, rationale in zip(rows, rationales)
+        bool(row.get("_FORCE_META"))
+        or bool(_clean_cell(row.get("RS_DBSNP", "")))
+        or bool(_clean_cell(rationale))
+        for row, rationale in zip(rows, rationales, strict=True)
     )
-    fieldnames = (
+    default_fieldnames = (
         OUTPUT_COLUMNS
         if has_meta
-        else [
-            field for field in OUTPUT_COLUMNS if field not in {"RS_DBSNP", "RATIONALE"}
-        ]
+        else [field for field in OUTPUT_COLUMNS if field not in {"RS_DBSNP", "RATIONALE"}]
     )
 
-    write_header = not output_path.exists() or (not append and first_time)
-    with output_path.open(
-        "w" if write_header else "a", newline="", encoding="utf-8"
-    ) as handle:
+    file_exists = output_path.exists() and output_path.stat().st_size > 0
+    write_header = not file_exists or (not append and first_time)
+    fieldnames = default_fieldnames
+    if not write_header and file_exists:
+        with output_path.open("r", newline="", encoding="utf-8") as existing_handle:
+            existing_header = next(csv.reader(existing_handle), None)
+        if existing_header:
+            fieldnames = existing_header
+
+    with output_path.open("w" if write_header else "a", newline="", encoding="utf-8") as handle:
         writer = csv.DictWriter(handle, fieldnames=fieldnames)
         if write_header:
             writer.writeheader()
-        for row, score, rationale in zip(rows, scores, rationales):
+        for row, score, rationale in zip(rows, scores, rationales, strict=True):
             if score is None:
                 continue
             payload = {
-                "GENOME_ASSEMBLY": row.get("GENOME_ASSEMBLY", ""),
-                "CHROMOSOME": row.get("CHROMOSOME", ""),
-                "POSITION": row.get("POSITION", ""),
-                "REFERENCE_NUCLEOTIDE": row.get("REFERENCE_NUCLEOTIDE", ""),
-                "ALTERNATE_NUCLEOTIDE": row.get("ALTERNATE_NUCLEOTIDE", ""),
+                "GENOME_ASSEMBLY": _clean_cell(row.get("GENOME_ASSEMBLY", "")),
+                "CHROMOSOME": _clean_cell(row.get("CHROMOSOME", "")),
+                "POSITION": _clean_cell(row.get("POSITION", ""), integer_like=True),
+                "REFERENCE_NUCLEOTIDE": _clean_cell(row.get("REFERENCE_NUCLEOTIDE", "")),
+                "ALTERNATE_NUCLEOTIDE": _clean_cell(row.get("ALTERNATE_NUCLEOTIDE", "")),
                 "SCORE_SOURCE": score_source,
                 "RAW_SCORE": f"{score:.6f}",
                 "RANK_SCORE": f"{score:.6f}",
+                "RS_DBSNP": _clean_cell(row.get("RS_DBSNP", "")),
+                "RATIONALE": _clean_cell(rationale),
             }
-            if has_meta:
-                payload["RS_DBSNP"] = row.get("RS_DBSNP", "")
-                payload["RATIONALE"] = rationale if rationale is not None else ""
             writer.writerow({key: payload.get(key, "") for key in fieldnames})
+    _WRITE_CALL_COUNT += 1
 
 
 def normalize_fieldnames(fieldnames: list[str]) -> dict[str, str]:
     return {canonical_name(field): field for field in fieldnames}
+
+
+def _canonicalize_known_columns(df: pd.DataFrame) -> pd.DataFrame:
+    field_map = normalize_fieldnames(list(df.columns))
+    rename_map: dict[str, str] = {}
+    for target in [*REQUIRED_COLUMNS, *_OPTIONAL_METADATA_COLUMNS]:
+        key = canonical_name(target)
+        if key in field_map and field_map[key] != target and target not in df.columns:
+            rename_map[field_map[key]] = target
+    return df.rename(columns=rename_map) if rename_map else df
 
 
 def read_variant_rows(
@@ -298,29 +362,19 @@ def read_variant_rows(
     field_map = normalize_fieldnames(fieldnames)
     missing = [col for col in REQUIRED_COLUMNS if canonical_name(col) not in field_map]
     if missing:
-        raise ValueError(
-            "The input CSV is missing required columns: " + ", ".join(missing)
-        )
+        raise ValueError("The input CSV is missing required columns: " + ", ".join(missing))
 
-    df = df.copy()
+    df = _canonicalize_known_columns(df.copy())
     df["POSITION"] = pd.to_numeric(df["POSITION"], errors="raise").astype(int)
     df["CHROMOSOME"] = df["CHROMOSOME"].astype(str)
 
     if variant_csv:
-        variant_df = pd.read_csv(variant_csv)
-        variant_df["POSITION"] = pd.to_numeric(
-            variant_df["POSITION"], errors="raise"
-        ).astype(int)
+        variant_df = _canonicalize_known_columns(pd.read_csv(variant_csv))
+        variant_df["POSITION"] = pd.to_numeric(variant_df["POSITION"], errors="raise").astype(int)
         variant_df["CHROMOSOME"] = variant_df["CHROMOSOME"].astype(str)
         df = df.merge(
             variant_df,
-            on=[
-                "GENOME_ASSEMBLY",
-                "CHROMOSOME",
-                "POSITION",
-                "REFERENCE_NUCLEOTIDE",
-                "ALTERNATE_NUCLEOTIDE",
-            ],
+            on=REQUIRED_COLUMNS,
             how="inner",
         )
 
@@ -329,65 +383,48 @@ def read_variant_rows(
         existing_df = pd.read_csv(exclude_path)
     elif output_mode == "append" and output_path and output_path.exists():
         existing_df = pd.read_csv(output_path)
-    if existing_df is not None:
-        if not existing_df.empty:
-            existing_df["POSITION"] = pd.to_numeric(
-                existing_df["POSITION"], errors="raise"
-            ).astype(int)
-            existing_df["CHROMOSOME"] = existing_df["CHROMOSOME"].astype(str)
-            existing_df = existing_df[
-                [
-                    "GENOME_ASSEMBLY",
-                    "CHROMOSOME",
-                    "POSITION",
-                    "REFERENCE_NUCLEOTIDE",
-                    "ALTERNATE_NUCLEOTIDE",
-                ]
-            ]
-            df = df.merge(
-                existing_df,
-                on=[
-                    "GENOME_ASSEMBLY",
-                    "CHROMOSOME",
-                    "POSITION",
-                    "REFERENCE_NUCLEOTIDE",
-                    "ALTERNATE_NUCLEOTIDE",
-                ],
-                how="left",
-                indicator=True,
-            )
-            df = df[df["_merge"] == "left_only"].drop(columns="_merge")
+    if existing_df is not None and not existing_df.empty:
+        existing_df = _canonicalize_known_columns(existing_df)
+        existing_df["POSITION"] = pd.to_numeric(existing_df["POSITION"], errors="raise").astype(int)
+        existing_df["CHROMOSOME"] = existing_df["CHROMOSOME"].astype(str)
+        existing_df = existing_df[REQUIRED_COLUMNS].drop_duplicates()
+        df = df.merge(
+            existing_df,
+            on=REQUIRED_COLUMNS,
+            how="left",
+            indicator=True,
+        )
+        df = df[df["_merge"] == "left_only"].drop(columns="_merge")
 
     rows = df.to_dict(orient="records")
     return fieldnames, rows
 
 
 def build_coding_status_instruction(variant: dict[str, Any]) -> str:
-    variant_lookup = {canonical_name(str(key)): value for key, value in variant.items()}
-    explicit_annotations: list[str] = []
-    for key, value in variant_lookup.items():
-        if value is None:
-            continue
-        text = str(value).strip()
-        if not text:
-            continue
-        if key in {
-            "CONSEQUENCE",
-            "VEP_CONSEQUENCE",
-            "MOST_SEVERE_CONSEQUENCE",
-            "EFFECT",
-            "ANNOTATION",
-            "IMPACT",
-            "PROTEIN_CHANGE",
-            "AA_CHANGE",
-            "GENE",
-            "GENE_SYMBOL",
-            "GENE_NAME",
-            "TRANSCRIPT",
-            "EXON",
-            "INTRON",
-        }:
-            explicit_annotations.append(text)
+    variant_lookup = {
+        canonical_name(str(key)): _clean_cell(value) for key, value in variant.items()
+    }
+    consequence_keys = {
+        "CONSEQUENCE",
+        "VEP_CONSEQUENCE",
+        "MOST_SEVERE_CONSEQUENCE",
+        "EFFECT",
+        "ANNOTATION",
+        "IMPACT",
+        "EXON",
+        "INTRON",
+    }
+    protein_change_keys = {
+        "PROTEIN_CHANGE",
+        "AA_CHANGE",
+        "REFERENCE_AMINO_ACID",
+        "ALTERNATE_AMINO_ACID",
+        "AMINO_ACID_POSITION",
+    }
+    consequence_annotations = [
+        text for key, text in variant_lookup.items() if key in consequence_keys and text
+    ]
+    has_protein_annotation = any(bool(variant_lookup.get(key)) for key in protein_change_keys)
 
     noncoding_markers = (
         "intron",
@@ -402,28 +439,19 @@ def build_coding_status_instruction(variant: dict[str, Any]) -> str:
         "non-coding",
         "regulatory",
     )
-    coding_markers = (
-        "missense",
-        "nonsense",
-        "frameshift",
-        "splice",
-        "stop",
-        "start",
-        "coding",
-        "exon",
-        "protein",
-        "aa",
+    coding_pattern = re.compile(
+        r"(?:missense|nonsense|frameshift|splice|stop|start|coding|exon|protein|\baa\b)"
     )
 
-    joined_annotations = " ".join(explicit_annotations).lower()
-    if any(marker in joined_annotations for marker in noncoding_markers):
+    joined_consequences = " ".join(consequence_annotations).lower()
+    if any(marker in joined_consequences for marker in noncoding_markers):
         return (
             "Use explicit non-coding annotation only when the variant "
             "annotation itself says the consequence is intronic, "
             "intergenic, UTR, or another non-coding effect; do not infer "
             "non-coding status from genomic coordinates alone."
         )
-    if any(marker in joined_annotations for marker in coding_markers):
+    if has_protein_annotation or coding_pattern.search(joined_consequences):
         return (
             "The provided annotations indicate a coding-region consequence; "
             "prioritize coding-sequence, splice-site, and protein-level "
@@ -436,6 +464,13 @@ def build_coding_status_instruction(variant: dict[str, Any]) -> str:
     )
 
 
+def _variant_field(variant: dict[str, Any], upper_key: str, *, integer_like: bool = False) -> str:
+    raw = variant.get(upper_key)
+    if raw is None:
+        raw = variant.get(upper_key.lower(), "")
+    return _clean_cell(raw, integer_like=integer_like)
+
+
 def build_prompt(
     disease_area: str,
     variant: dict[str, Any],
@@ -443,56 +478,25 @@ def build_prompt(
 ) -> str:
     variant_context = "\n".join(
         [
-            (
-                "- GENOME ASSEMBLY: "
-                f"{variant.get('GENOME_ASSEMBLY', variant.get('genome_assembly', ''))}"
-            ),
-            (
-                "- CHROMOSOME: "
-                f"{variant.get('CHROMOSOME', variant.get('chromosome', ''))}"
-            ),
-            ("- POSITION: " f"{variant.get('POSITION', variant.get('position', ''))}"),
-            (
-                "- REFERENCE NUCLEOTIDE: "
-                f"{variant.get('REFERENCE_NUCLEOTIDE', variant.get('reference_nucleotide', ''))}"
-            ),
-            (
-                "- ALTERNATE NUCLEOTIDE: "
-                f"{variant.get('ALTERNATE_NUCLEOTIDE', variant.get('alternate_nucleotide', ''))}"
-            ),
-            (
-                "- GENE SYMBOL: "
-                f"{variant.get('GENE_SYMBOL', variant.get('gene_symbol', ''))}"
-            ),
-            (
-                "- ENSEMBL TRANSCRIPT ID: "
-                f"{variant.get('ENSEMBL_TRANSCRIPT_ID', variant.get('ensembl_transcript_id', ''))}"
-            ),
-            (
-                "- REFERENCE AMINO ACID: "
-                f"{variant.get('REFERENCE_AMINO_ACID', variant.get('reference_amino_acid', ''))}"
-            ),
-            (
-                "- ALTERNATE AMINO ACID: "
-                f"{variant.get('ALTERNATE_AMINO_ACID', variant.get('alternate_amino_acid', ''))}"
-            ),
+            f"- GENOME ASSEMBLY: {_variant_field(variant, 'GENOME_ASSEMBLY')}",
+            f"- CHROMOSOME: {_variant_field(variant, 'CHROMOSOME')}",
+            f"- POSITION: {_variant_field(variant, 'POSITION', integer_like=True)}",
+            f"- REFERENCE NUCLEOTIDE: {_variant_field(variant, 'REFERENCE_NUCLEOTIDE')}",
+            f"- ALTERNATE NUCLEOTIDE: {_variant_field(variant, 'ALTERNATE_NUCLEOTIDE')}",
+            f"- GENE SYMBOL: {_variant_field(variant, 'GENE_SYMBOL')}",
+            f"- ENSEMBL TRANSCRIPT ID: {_variant_field(variant, 'ENSEMBL_TRANSCRIPT_ID')}",
+            f"- REFERENCE AMINO ACID: {_variant_field(variant, 'REFERENCE_AMINO_ACID')}",
+            f"- ALTERNATE AMINO ACID: {_variant_field(variant, 'ALTERNATE_AMINO_ACID')}",
             (
                 "- AMINO ACID POSITION: "
-                f"{variant.get('AMINO_ACID_POSITION', variant.get('amino_acid_position', ''))}"
+                f"{_variant_field(variant, 'AMINO_ACID_POSITION', integer_like=True)}"
             ),
         ]
     )
-    dbs = variant.get("RS_DBSNP", "")
-    # print(f"Building prompt for variant:\n{dbs}", flush=True)
-    # variant_context = "RS DBSNP: " + variant.get("RS_DBSNP", "")
     disease_context = (
-        "general disease contexts"
-        if disease_area.upper() == "GENERAL"
-        else disease_area.upper()
+        "general disease contexts" if disease_area.upper() == "GENERAL" else disease_area.upper()
     )
-    source_note = (
-        f"These variants originated from: {variant_source}. " if variant_source else ""
-    )
+    source_note = f"These variants originated from: {variant_source}. " if variant_source else ""
     coding_instruction = build_coding_status_instruction(variant)
 
     return f"""
@@ -529,13 +533,9 @@ def build_batch_prompt(
     variant_source: str | None = None,
 ) -> str:
     disease_context = (
-        "general disease contexts"
-        if disease_area.upper() == "GENERAL"
-        else disease_area.upper()
+        "general disease contexts" if disease_area.upper() == "GENERAL" else disease_area.upper()
     )
-    source_note = (
-        f"These variants originated from: {variant_source}. " if variant_source else ""
-    )
+    source_note = f"These variants originated from: {variant_source}. " if variant_source else ""
 
     lines: list[str] = [
         "You are a clinical genomics variant prioritization assistant.",
@@ -556,25 +556,18 @@ def build_batch_prompt(
         variant_context = "\n".join(
             [
                 f"  - row_id: {idx}",
+                f"  - GENOME ASSEMBLY: {_variant_field(variant, 'GENOME_ASSEMBLY')}",
+                f"  - CHROMOSOME: {_variant_field(variant, 'CHROMOSOME')}",
+                f"  - POSITION: {_variant_field(variant, 'POSITION', integer_like=True)}",
+                (f"  - REFERENCE NUCLEOTIDE: {_variant_field(variant, 'REFERENCE_NUCLEOTIDE')}"),
+                (f"  - ALTERNATE NUCLEOTIDE: {_variant_field(variant, 'ALTERNATE_NUCLEOTIDE')}"),
+                f"  - GENE SYMBOL: {_variant_field(variant, 'GENE_SYMBOL')}",
+                (f"  - ENSEMBL TRANSCRIPT ID: {_variant_field(variant, 'ENSEMBL_TRANSCRIPT_ID')}"),
+                (f"  - REFERENCE AMINO ACID: {_variant_field(variant, 'REFERENCE_AMINO_ACID')}"),
+                (f"  - ALTERNATE AMINO ACID: {_variant_field(variant, 'ALTERNATE_AMINO_ACID')}"),
                 (
-                    "  - GENOME ASSEMBLY: "
-                    f"{variant.get('GENOME_ASSEMBLY', variant.get('genome_assembly', ''))}"
-                ),
-                (
-                    "  - CHROMOSOME: "
-                    f"{variant.get('CHROMOSOME', variant.get('chromosome', ''))}"
-                ),
-                (
-                    "  - POSITION: "
-                    f"{variant.get('POSITION', variant.get('position', ''))}"
-                ),
-                (
-                    "  - REFERENCE NUCLEOTIDE: "
-                    f"{variant.get('REFERENCE_NUCLEOTIDE', variant.get('reference_nucleotide', ''))}"
-                ),
-                (
-                    "  - ALTERNATE NUCLEOTIDE: "
-                    f"{variant.get('ALTERNATE_NUCLEOTIDE', variant.get('alternate_nucleotide', ''))}"
+                    "  - AMINO ACID POSITION: "
+                    f"{_variant_field(variant, 'AMINO_ACID_POSITION', integer_like=True)}"
                 ),
             ]
         )
@@ -608,42 +601,83 @@ def _response_was_truncated(item: Any) -> bool:
     if not isinstance(item, dict):
         return False
 
-    for candidate in (item, item.get("response"), item.get("message")):
+    resp = item.get("response")
+    resp_body = resp.get("body") if isinstance(resp, dict) else None
+    for candidate in (item, resp_body, resp, item.get("message")):
         if not isinstance(candidate, dict):
             continue
         choices = candidate.get("choices") or []
         if not isinstance(choices, list) or not choices:
             continue
         first_choice = choices[0]
-        if (
-            isinstance(first_choice, dict)
-            and first_choice.get("finish_reason") == "length"
-        ):
+        if isinstance(first_choice, dict) and first_choice.get("finish_reason") == "length":
             return True
     return False
 
 
-def _looks_like_partial_json_response(text: str) -> bool:
+def _strip_markdown_fence(text: str) -> str:
     cleaned = text.strip()
-    if not cleaned:
-        return False
     if cleaned.startswith("```"):
         cleaned = re.sub(r"^```(?:json)?\s*", "", cleaned)
         cleaned = re.sub(r"\s*```$", "", cleaned)
-    return (cleaned.startswith("{") and cleaned.count("{") > cleaned.count("}")) or (
-        cleaned.startswith("[") and cleaned.count("[") > cleaned.count("]")
-    )
+    return cleaned.strip()
+
+
+_EXPLICIT_SCORE_PAIR_RE = re.compile(
+    r'"score"\s*:\s*([+-]?(?:\d+(?:\.\d+)?|\.\d+)(?:[eE][+-]?\d+)?|true|false|null|nan|-?inf(?:inity)?)(?=\s*[,}\]])',
+    flags=re.IGNORECASE,
+)
+
+
+def _looks_like_partial_json_response(text: str) -> bool:
+    cleaned = _strip_markdown_fence(text)
+    if not cleaned:
+        return False
+    try:
+        json.loads(cleaned)
+        return False
+    except json.JSONDecodeError:
+        pass
+
+    decoder = json.JSONDecoder()
+    if cleaned.startswith(("{", "[")):
+        try:
+            decoder.raw_decode(cleaned, 0)
+            return False
+        except json.JSONDecodeError:
+            return True
+
+    score_brace = re.search(r'\{\s*"score"\s*:', cleaned, flags=re.IGNORECASE)
+    if score_brace is not None:
+        try:
+            decoder.raw_decode(cleaned, score_brace.start())
+            return False
+        except json.JSONDecodeError:
+            return _EXPLICIT_SCORE_PAIR_RE.search(cleaned, score_brace.start()) is None
+    return False
 
 
 def parse_score_from_response(response_text: str) -> float:
     return parse_score_and_rationale(response_text)[0]
 
 
+def _normalize_rationale(value: Any) -> str:
+    return re.sub(r"[\r\n]+", " ", _clean_cell(value)).strip()
+
+
+def _score_from_mapping(mapping: dict[str, Any]) -> tuple[float, str] | None:
+    lowered = {str(k).lower(): v for k, v in mapping.items()}
+    if "score" not in lowered:
+        return None
+    score_value = lowered["score"]
+    rationale = _normalize_rationale(lowered.get("rationale", ""))
+    if score_value is None:
+        return NO_SCORE, rationale
+    return _checked_score(score_value), rationale
+
+
 def parse_score_and_rationale(response_text: str) -> tuple[float, str]:
-    cleaned = response_text.strip()
-    if cleaned.startswith("```"):
-        cleaned = re.sub(r"^```(?:json)?\s*", "", cleaned)
-        cleaned = re.sub(r"\s*```$", "", cleaned)
+    cleaned = _strip_markdown_fence(response_text)
 
     if _looks_like_partial_json_response(cleaned):
         raise ValueError(
@@ -651,68 +685,66 @@ def parse_score_and_rationale(response_text: str) -> tuple[float, str]:
             "payload; the model likely hit its token limit."
         )
 
+    if not cleaned:
+        return NO_SCORE, ""
+
     try:
         parsed: Any = json.loads(cleaned)
     except json.JSONDecodeError:
         parsed = None
-
-    def normalize_rationale(value: str) -> str:
-        return re.sub(r"[\r\n]+", " ", str(value)).strip()
-
-    score_found = True
-    if isinstance(parsed, dict):
-        score_value = parsed.get("score")
-        rationale = normalize_rationale(parsed.get("rationale", ""))
-        if score_value is None:
-            score_value = -1.0
-            score_found = False
-        score = float(score_value)
-        if score_found and not 0.0 <= score <= 1.0:
-            print(f"Scored value is outside the normalized range: {score}")
-        return score, rationale
-
-    match = re.search(
-        r'"score"\s*:\s*(\d+(?:\.\d+)?)',
-        cleaned,
-        flags=re.IGNORECASE,
-    )
-    if match:
-        score = float(match.group(1))
     else:
-        number_match = re.search(
-            r"(?<![\w.])(?:0|1)(?:\.\d+)?(?![\w.])",
+        if isinstance(parsed, dict):
+            extracted = _score_from_mapping(parsed)
+            if extracted is not None:
+                return extracted
+            return NO_SCORE, _normalize_rationale(parsed.get("rationale", ""))
+        if parsed is None:
+            return NO_SCORE, ""
+        return _checked_score(parsed), ""
+
+    decoder = json.JSONDecoder()
+    for match in re.finditer(r"\{", cleaned):
+        try:
+            candidate, _end = decoder.raw_decode(cleaned, match.start())
+        except json.JSONDecodeError:
+            continue
+        if isinstance(candidate, dict):
+            extracted = _score_from_mapping(candidate)
+            if extracted is not None:
+                return extracted
+
+    explicit_pair = _EXPLICIT_SCORE_PAIR_RE.search(cleaned)
+    if explicit_pair is not None:
+        token = explicit_pair.group(1)
+        low_tok = token.lower()
+        rationale_match = re.search(
+            r'"rationale"\s*:\s*"((?:\\.|[^"\\])*)"',
             cleaned,
+            flags=re.IGNORECASE,
         )
-        if number_match is None:
-            score = -1.0
-            score_found = False
-        else:
-            score = float(number_match.group(0))
+        rationale = (
+            _normalize_rationale(rationale_match.group(1))
+            if rationale_match
+            else _normalize_rationale(cleaned)
+        )
+        if low_tok == "null":
+            return NO_SCORE, rationale
+        if low_tok in {"true", "false"}:
+            return _checked_score(low_tok == "true"), rationale
+        return _checked_score(token), rationale
 
-    if score_found and not 0.0 <= score <= 1.0:
-        print(f"Scored value is outside the normalized range: {score}")
-
-    rationale_match = re.search(
-        r'"rationale"\s*:\s*"((?:\\.|[^"\\])*)"',
+    if re.fullmatch(
+        r"[+-]?(?:\d+(?:\.\d+)?|\.\d+)(?:[eE][+-]?\d+)?|(?:[+-]?inf(?:inity)?|nan)",
         cleaned,
         flags=re.IGNORECASE,
-    )
-    if rationale_match:
-        rationale = normalize_rationale(
-            bytes(rationale_match.group(1), "utf-8").decode("unicode_escape")
-        )
-    else:
-        rationale = normalize_rationale(
-            bytes(cleaned.strip(), "utf-8").decode("unicode_escape")
-        )
-    return score, rationale
+    ):
+        return _checked_score(cleaned), ""
+
+    return NO_SCORE, _normalize_rationale(cleaned)
 
 
 def parse_batch_scores(response_text: str) -> dict[int, float]:
-    return {
-        row_id: result[0]
-        for row_id, result in parse_batch_results(response_text).items()
-    }
+    return {row_id: result[0] for row_id, result in parse_batch_results(response_text).items()}
 
 
 def parse_batch_results(response_text: str) -> dict[int, tuple[float, str]]:
@@ -742,13 +774,9 @@ def parse_batch_results(response_text: str) -> dict[int, tuple[float, str]]:
             if recovered_items:
                 parsed = recovered_items
             else:
-                raise ValueError(
-                    f"Model output was not valid JSON: {response_text!r}"
-                ) from exc
+                raise ValueError(f"Model output was not valid JSON: {response_text!r}") from exc
         else:
-            raise ValueError(
-                f"Model output was not valid JSON: {response_text!r}"
-            ) from exc
+            raise ValueError(f"Model output was not valid JSON: {response_text!r}") from exc
 
     if isinstance(parsed, dict):
         if "results" in parsed:
@@ -770,10 +798,10 @@ def parse_batch_results(response_text: str) -> dict[int, tuple[float, str]]:
             score_value = item.get("score")
             if score_value is None:
                 raise ValueError(f"Missing score in batch item: {item!r}")
-            rationale = str(item.get("rationale", "")).strip()
-            batch_results[int(row_id)] = (float(score_value), rationale)
+            rationale = _normalize_rationale(item.get("rationale", ""))
+            batch_results[int(row_id)] = (_checked_score(score_value), rationale)
         else:
-            batch_results[idx] = (float(item), "")
+            batch_results[idx] = (_checked_score(item), "")
 
     return batch_results
 
@@ -843,18 +871,14 @@ def call_openrouter_with_details(
         "X-Title": "llm_vep",
     }
     request_data = json.dumps(payload).encode("utf-8")
-    req = request.Request(
-        DEFAULT_ENDPOINT, data=request_data, headers=headers, method="POST"
-    )
+    req = request.Request(DEFAULT_ENDPOINT, data=request_data, headers=headers, method="POST")
 
     try:
         with request.urlopen(req, timeout=timeout) as response:
             body = response.read().decode("utf-8")
     except error.HTTPError as exc:
         detail = exc.read().decode("utf-8", errors="replace")
-        raise RuntimeError(
-            f"OpenRouter API request failed with HTTP {exc.code}: {detail}"
-        ) from exc
+        raise RuntimeError(f"OpenRouter API request failed with HTTP {exc.code}: {detail}") from exc
     except error.URLError as exc:
         raise RuntimeError(f"OpenRouter request failed: {exc}") from exc
 
@@ -879,8 +903,7 @@ def call_openrouter_with_details(
             text = reasoning
         elif message.get("tool_calls"):
             raise RuntimeError(
-                "OpenRouter returned a tool-call response without assistant text: "
-                f"{message!r}"
+                f"OpenRouter returned a tool-call response without assistant text: {message!r}"
             )
         else:
             raise RuntimeError(
@@ -905,7 +928,7 @@ def call_openrouter(
     temperature: float,
     timeout: int = 60,
     variant_source: str | None = None,
-) -> Tuple[float, str]:
+) -> tuple[float, str]:
     score, rationale = call_openrouter_with_details(
         api_key,
         model,
@@ -938,9 +961,7 @@ def _get_openrouter_json(
             body = response.read().decode("utf-8")
     except error.HTTPError as exc:
         detail = exc.read().decode("utf-8", errors="replace")
-        raise RuntimeError(
-            f"OpenRouter GET request failed with HTTP {exc.code}: {detail}"
-        ) from exc
+        raise RuntimeError(f"OpenRouter GET request failed with HTTP {exc.code}: {detail}") from exc
     except error.URLError as exc:
         raise RuntimeError(f"OpenRouter GET request failed: {exc}") from exc
 
@@ -971,9 +992,7 @@ def _post_openrouter_json(
             body = response.read().decode("utf-8")
     except error.HTTPError as exc:
         detail = exc.read().decode("utf-8", errors="replace")
-        raise RuntimeError(
-            f"OpenRouter API request failed with HTTP {exc.code}: {detail}"
-        ) from exc
+        raise RuntimeError(f"OpenRouter API request failed with HTTP {exc.code}: {detail}") from exc
     except error.URLError as exc:
         raise RuntimeError(f"OpenRouter request failed: {exc}") from exc
 
@@ -987,18 +1006,44 @@ def _extract_batch_response_text(item: Any) -> str:
     if not isinstance(item, dict):
         return ""
 
+    if item.get("error") is not None:
+        raise RuntimeError(f"OpenRouter batch item returned error: {item['error']!r}")
+
+    if _response_was_truncated(item):
+        raise ValueError(
+            "OpenRouter batch response was truncated because the model hit its token limit."
+        )
+
     if "output_text" in item and isinstance(item["output_text"], str):
         return item["output_text"]
 
     response = item.get("response")
     if isinstance(response, dict):
+        status_code = response.get("status_code")
+        if isinstance(status_code, int) and status_code >= 400:
+            raise RuntimeError(
+                f"OpenRouter batch item failed with HTTP {status_code}: {response.get('body')!r}"
+            )
+        body = response.get("body")
+        if isinstance(body, dict):
+            body_choices = body.get("choices")
+            if isinstance(body_choices, list) and body_choices:
+                first = body_choices[0]
+                if isinstance(first, dict):
+                    message = first.get("message") or {}
+                    text = _extract_openrouter_text(message.get("content"))
+                    if text:
+                        return text
+            text = _extract_openrouter_text(body.get("content"))
+            if text:
+                return text
         text = _extract_openrouter_text(response.get("content"))
         if text:
             return text
         text = _extract_openrouter_text(response.get("text"))
         if text:
             return text
-        if "choices" in response and isinstance(response["choices"], list):
+        if "choices" in response and isinstance(response["choices"], list) and response["choices"]:
             message = response["choices"][0].get("message") or {}
             text = _extract_openrouter_text(message.get("content"))
             if text:
@@ -1038,9 +1083,7 @@ def _parse_openrouter_batch_response(
     if not items and isinstance(batch_response, list):
         items = batch_response
     if not items:
-        raise ValueError(
-            f"Batch response did not contain any result items: {batch_response!r}"
-        )
+        raise ValueError(f"Batch response did not contain any result items: {batch_response!r}")
 
     parsed: dict[int, tuple[float, str]] = {}
     for index, item in enumerate(items):
@@ -1061,15 +1104,11 @@ def _parse_openrouter_batch_response(
         try:
             score, rationale = parse_score_and_rationale(text)
         except ValueError as exc:
-            raise ValueError(
-                f"Could not parse batch result for row {row_id}: {text!r}"
-            ) from exc
+            raise ValueError(f"Could not parse batch result for row {row_id}: {text!r}") from exc
         parsed[row_id] = (score, rationale)
 
     if not parsed:
-        raise ValueError(
-            f"Batch API response had no parseable scoring output: {batch_response!r}"
-        )
+        raise ValueError(f"Batch API response had no parseable scoring output: {batch_response!r}")
     return parsed
 
 
@@ -1130,10 +1169,13 @@ def call_openrouter_batch_with_details(
     batch_id = batch_response.get("id")
     if not batch_id:
         raise RuntimeError(f"OpenRouter did not return a batch id: {batch_response!r}")
+    print(f"Submitted OpenRouter batch id: {batch_id}", flush=True)
 
+    terminal_statuses = {"completed", "failed", "cancelled", "expired"}
+    pending_statuses = {"validating", "queued", "in_progress", "finalizing"}
     status = str(batch_response.get("status") or "").lower()
-    if status not in {"completed", "failed", "cancelled"}:
-        for attempt in range(20):
+    if status not in terminal_statuses:
+        for _attempt in range(20):
             time.sleep(2)
             try:
                 batch_response = _get_openrouter_json(
@@ -1148,20 +1190,22 @@ def call_openrouter_batch_with_details(
                 print(f"Error retrieving batch status: {exc}", flush=True)
                 raise
             status = str(batch_response.get("status") or "").lower()
-            print(f"Batch status: {status}", flush=True)
-            if status in {"completed", "failed", "cancelled"}:
+            print(f"Batch {batch_id} status: {status}", flush=True)
+            if status in terminal_statuses:
                 break
-            if status not in {"validating", "queued", "in_progress"}:
+            if status not in pending_statuses:
                 break
 
     if status == "failed":
         error_info = batch_response.get("error")
-        raise RuntimeError(f"OpenRouter batch failed: {error_info!r}")
+        raise RuntimeError(f"OpenRouter batch {batch_id} failed: {error_info!r}")
     if status == "cancelled":
-        raise RuntimeError(f"OpenRouter batch was cancelled: {batch_response!r}")
+        raise RuntimeError(f"OpenRouter batch {batch_id} was cancelled: {batch_response!r}")
+    if status == "expired":
+        raise RuntimeError(f"OpenRouter batch {batch_id} expired: {batch_response!r}")
     if status != "completed":
         raise RuntimeError(
-            f"OpenRouter batch did not complete in time: {batch_response!r}"
+            f"OpenRouter batch {batch_id} did not complete in time: {batch_response!r}"
         )
 
     batch_items: list[Any] = []
@@ -1175,9 +1219,7 @@ def call_openrouter_batch_with_details(
         batch_items = batch_response["result"]
 
     if not batch_items:
-        raise RuntimeError(
-            f"Unexpected OpenRouter batch response format: {batch_response!r}"
-        )
+        raise RuntimeError(f"Unexpected OpenRouter batch response format: {batch_response!r}")
 
     parsed: dict[int, tuple[float, str]] = {}
     for item in batch_items:
@@ -1198,15 +1240,12 @@ def call_openrouter_batch_with_details(
         for local_index, result in chunk_results.items():
             row_index = base_index + local_index
             if row_index < 0 or row_index >= len(variants):
-                raise ValueError(
-                    "Batch response contained a row_id outside the provided input."
-                )
+                raise ValueError("Batch response contained a row_id outside the provided input.")
             parsed[row_index] = result
 
     if not parsed:
         raise RuntimeError(
-            f"OpenRouter batch response contained no parseable results: "
-            f"{batch_response!r}"
+            f"OpenRouter batch response contained no parseable results: {batch_response!r}"
         )
     return parsed
 
@@ -1265,39 +1304,19 @@ def score_variants(
     output_path: Path | None = None,
     score_source: str = "OPENROUTER",
     append: bool = False,
+    use_batch_api: bool = False,
 ) -> tuple[list[float], list[str]]:
-    def report_progress(
-        completed: int,
-        total: int,
-        next_threshold: int,
-    ) -> int:
-        while completed >= next_threshold and next_threshold <= total:
-            emit_progress(
-                f"Progress: {next_threshold} / {total} variants completed.",
-                progress_file,
-            )
-            if output_path is not None:
-                write_partial_output_csv(
-                    True,
-                    output_path,
-                    rows,
-                    scores,
-                    rationales,
-                    score_source,
-                    append=append,
-                )
-            next_threshold += progress_interval
-        return next_threshold
+    run_has_rs = any(bool(_clean_cell(r.get("RS_DBSNP", ""))) for r in rows)
+    if run_has_rs:
+        rows = [{**r, "_FORCE_META": True} for r in rows]
 
-    if batch_size <= 1 and chunks_per_openrouter_batch <= 1:
+    if not use_batch_api and batch_size <= 1 and chunks_per_openrouter_batch <= 1:
         scores: list[float | None] = [None] * len(rows)
         rationales: list[str | None] = [None] * len(rows)
         emit_progress(
-            f"Starting scoring for {len(rows)} variants "
-            f"(progress every {progress_interval}).",
+            f"Starting scoring for {len(rows)} variants (progress every {progress_interval}).",
             progress_file,
         )
-        next_threshold = progress_interval
         current_row_group: list[dict[str, Any]] = []
         current_score_group: list[float | None] = []
         current_rationale_group: list[str | None] = []
@@ -1305,6 +1324,8 @@ def score_variants(
         for idx, row in enumerate(rows, start=1):
             current_row_group.append(row)
             last_error: Exception | None = None
+            score: float = NO_SCORE
+            rationale = ""
             for attempt in range(1, max_retries + 1):
                 try:
                     score, rationale = call_openrouter(
@@ -1315,28 +1336,6 @@ def score_variants(
                         temperature,
                         variant_source=variant_source,
                     )
-                    current_score_group.append(float(score))
-                    current_rationale_group.append(rationale)
-                    scores[idx - 1] = score
-                    rationales[idx - 1] = rationale
-                    if len(current_row_group) >= progress_interval or idx == len(rows):
-                        write_partial_output_csv(
-                            first_time,
-                            output_path,
-                            current_row_group,
-                            current_score_group,
-                            current_rationale_group,
-                            score_source,
-                            append=append,
-                        )
-                        first_time = False
-                        current_row_group.clear()
-                        current_score_group.clear()
-                        current_rationale_group.clear()
-                        emit_progress(
-                            f"Progress: {idx} / {len(rows)} variants completed.",
-                            progress_file,
-                        )
                     break
                 except Exception as exc:  # pragma: no cover - fallback path
                     last_error = exc
@@ -1347,32 +1346,84 @@ def score_variants(
                             flush=True,
                         )
                         continue
-                    raise RuntimeError(
-                        f"Failed to score row {idx}: {exc}"
-                    ) from last_error
+                    raise RuntimeError(f"Failed to score row {idx}: {exc}") from last_error
+
+            current_score_group.append(float(score))
+            current_rationale_group.append(rationale)
+            scores[idx - 1] = score
+            rationales[idx - 1] = rationale
+            if len(current_row_group) >= progress_interval or idx == len(rows):
+                if output_path is not None:
+                    write_partial_output_csv(
+                        first_time,
+                        output_path,
+                        current_row_group,
+                        current_score_group,
+                        current_rationale_group,
+                        score_source,
+                        append=append,
+                    )
+                    first_time = False
+                current_row_group.clear()
+                current_score_group.clear()
+                current_rationale_group.clear()
+                emit_progress(
+                    f"Progress: {idx} / {len(rows)} variants completed.",
+                    progress_file,
+                )
         if len(scores) != len(rows):
             raise RuntimeError("Mismatch between row count and scored row count.")
-        return [float(value) for value in scores], rationales
+        return [float(value) for value in scores if value is not None], [
+            str(r or "") for r in rationales
+        ]
 
-    scores: list[float | None] = [None] * len(rows)
-    rationales: list[str | None] = [None] * len(rows)
+    scores = [None] * len(rows)
+    rationales = [None] * len(rows)
     emit_progress(
         f"Starting chunked batch scoring for {len(rows)} variants "
         f"(progress every {progress_interval}).",
         progress_file,
     )
-    if output_path is not None:
-        write_partial_output_csv(
-            True, output_path, rows, scores, rationales, score_source, append=append
-        )
-    next_threshold = progress_interval
-
+    if batch_size < 1:
+        raise ValueError("batch_size must be at least 1.")
     if chunks_per_openrouter_batch < 1:
         raise ValueError("chunks_per_openrouter_batch must be at least 1.")
+
+    next_threshold = progress_interval
+    flushed_up_to = 0
+    first_time = True
+
+    def flush_batch_progress(force_final: bool = False) -> None:
+        nonlocal flushed_up_to, first_time, next_threshold
+        contiguous_end = flushed_up_to
+        while contiguous_end < len(rows) and scores[contiguous_end] is not None:
+            contiguous_end += 1
+        while contiguous_end >= next_threshold and next_threshold <= len(rows):
+            emit_progress(
+                f"Progress: {next_threshold} / {len(rows)} variants completed.",
+                progress_file,
+            )
+            next_threshold += progress_interval
+        should_write = contiguous_end > flushed_up_to and (
+            force_final or (contiguous_end - flushed_up_to) >= progress_interval
+        )
+        if should_write and output_path is not None:
+            write_partial_output_csv(
+                first_time,
+                output_path,
+                rows[flushed_up_to:contiguous_end],
+                scores[flushed_up_to:contiguous_end],
+                rationales[flushed_up_to:contiguous_end],
+                score_source,
+                append=append,
+            )
+            first_time = False
+            flushed_up_to = contiguous_end
 
     for start in range(0, len(rows), batch_size * chunks_per_openrouter_batch):
         chunk_group = rows[start : start + batch_size * chunks_per_openrouter_batch]
         chunk_results: dict[int, tuple[float, str]] = {}
+        used_subchunk_fallback = False
         for attempt in range(1, max_retries + 1):
             try:
                 chunk_results = call_openrouter_batch_with_details(
@@ -1396,7 +1447,7 @@ def score_variants(
                     continue
                 if batch_size > 1:
                     emit_progress(
-                        "Batch failed; retrying with smaller " "per-request chunks.",
+                        "Batch failed; retrying with smaller per-request chunks.",
                         progress_file,
                     )
                     sub_scores, sub_rationales = score_variants(
@@ -1410,51 +1461,43 @@ def score_variants(
                         chunks_per_openrouter_batch=chunks_per_openrouter_batch,
                         variant_source=variant_source,
                         progress_file=progress_file,
-                        output_path=output_path,
+                        output_path=None,
                         score_source=score_source,
                         append=append,
+                        use_batch_api=False,
                     )
                     for index, value in enumerate(sub_scores):
                         scores[start + index] = float(value)
                         rationales[start + index] = sub_rationales[index]
-                    completed = sum(1 for value in scores if value is not None)
-                    next_threshold = report_progress(
-                        completed, len(rows), next_threshold
-                    )
+                    used_subchunk_fallback = True
                     break
                 raise RuntimeError(
-                    "Failed to score batch group "
-                    f"{start}:{start + len(chunk_group)}: {exc}"
+                    f"Failed to score batch group {start}:{start + len(chunk_group)}: {exc}"
                 ) from exc
 
-        for row_index, result in chunk_results.items():
-            global_index = start + row_index
-            if global_index < 0 or global_index >= len(rows):
-                raise ValueError(
-                    "Batch response contained a row_id outside the input rows."
-                )
-            value, rationale = result
-            scores[global_index] = float(value)
-            rationales[global_index] = rationale
+        if not used_subchunk_fallback:
+            for row_index, result in chunk_results.items():
+                global_index = start + row_index
+                if global_index < 0 or global_index >= len(rows):
+                    raise ValueError("Batch response contained a row_id outside the input rows.")
+                value, rationale = result
+                scores[global_index] = float(value)
+                rationales[global_index] = rationale
 
-        completed = sum(1 for value in scores if value is not None)
-        next_threshold = report_progress(completed, len(rows), next_threshold)
+        flush_batch_progress(force_final=False)
 
     for idx, value in enumerate(scores):
         if value is None:
-            raise RuntimeError(
-                "No score was produced for row " f"{idx} in batched mode."
-            )
+            raise RuntimeError(f"No score was produced for row {idx} in batched mode.")
 
+    flush_batch_progress(force_final=True)
     emit_progress(
         f"Completed: {len(rows)} / {len(rows)} variants.",
         progress_file,
     )
-    if output_path is not None:
-        write_partial_output_csv(
-            True, output_path, rows, scores, rationales, score_source, append=append
-        )
-    return [float(value) for value in scores], rationales
+    return [float(value) for value in scores if value is not None], [
+        str(r or "") for r in rationales
+    ]
 
 
 def write_output_csv(
@@ -1472,15 +1515,16 @@ def write_output_csv(
     variant_source: str | None = None,
     score_source: str = "OPENROUTER",
     progress_interval: int = 10,
-    api_mode: str = "batch",
+    api_mode: str = "sync",
     skip_rows: int = 0,
     output_mode: str = "overwrite",
 ) -> None:
     if output_path is None:
-        output_path = (
-            variant_csv if isinstance(variant_csv, Path) else Path(str(variant_csv))
-        )
+        output_path = variant_csv if isinstance(variant_csv, Path) else Path(str(variant_csv))
         variant_csv = None
+
+    if not output_path.parent.exists():
+        raise FileNotFoundError(f"Output directory does not exist: {output_path.parent}")
 
     resolved_api_key = api_key
     if resolved_api_key is None:
@@ -1494,7 +1538,7 @@ def write_output_csv(
 
     fieldnames, rows = read_variant_rows(
         input_csv,
-        variant_csv,
+        str(variant_csv) if variant_csv is not None else None,
         output_path,
         exclude_path,
         skip_rows=skip_rows,
@@ -1510,6 +1554,7 @@ def write_output_csv(
         "output_path": output_path,
         "score_source": score_source,
         "append": output_mode == "append",
+        "use_batch_api": api_mode == "batch",
     }
     supported_kwargs = {}
     try:
@@ -1520,6 +1565,7 @@ def write_output_csv(
         if key in accepted:
             supported_kwargs[key] = value
 
+    writes_before = _WRITE_CALL_COUNT
     scoring_result = score_variants(
         rows,
         disease_area,
@@ -1530,6 +1576,18 @@ def write_output_csv(
         **supported_kwargs,
     )
     scores, rationales = _coerce_score_result(scoring_result)
+    if writes_before == _WRITE_CALL_COUNT and (
+        output_mode == "overwrite" or rows or not output_path.exists()
+    ):
+        write_partial_output_csv(
+            True,
+            output_path,
+            rows,
+            scores,
+            rationales,
+            score_source,
+            append=output_mode == "append",
+        )
 
 
 def main() -> int:
@@ -1552,12 +1610,8 @@ def main() -> int:
         variant_csv = str(variant_path)
 
     try:
-        # out_path = resolve_output_path(args.output_name)
         out_path = Path(args.output_name)
-        if args.exclude_name:
-            exclude_path = Path(args.exclude_name)
-        else:
-            exclude_path = None
+        exclude_path = Path(args.exclude_name) if args.exclude_name else None
         write_output_csv(
             str(input_csv),
             variant_csv,
